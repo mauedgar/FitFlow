@@ -79,3 +79,24 @@ and the existing statistics definitions are preserved.
 These are bounded repairs of observed consumer/guard defects; actual native
 CI and independent successor review are still required. No retained-data
 migration, release, new API endpoint or change to revocation policy.
+
+## Control 017 — bounded bearer principal parity
+
+Both bearer pipelines call the same strict principal validator before
+admission: active must be literal True, deleted_at must be present and None,
+and UserPublic projection must validate. The ORM guard keeps its ORM return
+type; the normalized guard returns the projection. The existing
+to_user_public conversion constructs the same four public fields (id, email,
+role, active). This is shared principal admission, not complete equivalence
+of pipeline implementation or all HTTP response bodies. Early token and
+session denial details remain the existing endpoint contracts; role denial
+remains 403 and persistence unavailability 503.
+
+The dual-route regression covers malformed/missing/inactive/deleted
+principals, ledger and user lookup outages, and a controlled signed-expiry
+boundary reached after a real user lookup. The clock substitution is
+test-only; it is not a production clock or a concurrency qualification.
+Existing signed-session and schema evidence boundaries remain unchanged.
+The [IR022 original](https://github.com/mauedgar/ts-execution-transport/blob/55b305ef5cdf76cf4bf5b6cc9d4141a290f38ae2/results/FITFLOW-PR118-IR022-S03-PARITY-REPAIR-20261129-001/ORIGINAL.md)
+is preserved. Successor native CI and applicable independent review remain
+required.

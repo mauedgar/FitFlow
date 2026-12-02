@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from types import SimpleNamespace
 
 import httpx
@@ -353,10 +353,12 @@ async def test_legacy_refresh_cannot_mint_access_even_before_original_expiration
 
 
 
+@pytest.mark.parametrize("path", ["/auth/me", "/bookings/me"])
 async def test_current_user_final_pg_lookup_error_returns_503(
     api_client: httpx.AsyncClient,
     persisted_auth_user: tuple[uuid.UUID, str, str],
     monkeypatch: pytest.MonkeyPatch,
+    path: str,
 ) -> None:
     """An outage after the SID check is still persistence-unavailable."""
     _uid, email, password = persisted_auth_user
@@ -372,7 +374,7 @@ async def test_current_user_final_pg_lookup_error_returns_503(
 
     monkeypatch.setattr(auth_deps.user_crud, "get", unavailable)
     response = await api_client.get(
-        f"{settings.API_V1_STR}/auth/me",
+        f"{settings.API_V1_STR}{path}",
         headers={"Authorization": f"Bearer {access}"},
     )
     assert response.status_code == 503, response.text
@@ -380,10 +382,12 @@ async def test_current_user_final_pg_lookup_error_returns_503(
 
 
 @pytest.mark.parametrize("principal_state", ["missing", "inactive", "deleted"])
+@pytest.mark.parametrize("path", ["/auth/me", "/bookings/me"])
 async def test_registered_sid_denies_unavailable_principal_uniformly(
     api_client: httpx.AsyncClient,
     persisted_auth_user: tuple[uuid.UUID, str, str],
     monkeypatch: pytest.MonkeyPatch,
+    path: str,
     principal_state: str,
 ) -> None:
     """Registered signed SID cannot authenticate a missing/inactive/deleted user."""
@@ -409,7 +413,7 @@ async def test_registered_sid_denies_unavailable_principal_uniformly(
 
     monkeypatch.setattr(auth_deps.user_crud, "get", state_get)
     denied = await api_client.get(
-        f"{settings.API_V1_STR}/auth/me",
+        f"{settings.API_V1_STR}{path}",
         headers={"Authorization": f"Bearer {access}"},
     )
     assert denied.status_code == status.HTTP_401_UNAUTHORIZED, denied.text
@@ -417,10 +421,12 @@ async def test_registered_sid_denies_unavailable_principal_uniformly(
     assert denied.headers.get("www-authenticate") == "Bearer"
 
 
+@pytest.mark.parametrize("path", ["/auth/me", "/bookings/me"])
 async def test_registered_sid_database_lookup_outage_returns_503(
     api_client: httpx.AsyncClient,
     persisted_auth_user: tuple[uuid.UUID, str, str],
     monkeypatch: pytest.MonkeyPatch,
+    path: str,
 ) -> None:
     """A session-ledger failure cannot be disguised as invalid credentials."""
     _uid, email, password = persisted_auth_user
@@ -435,7 +441,7 @@ async def test_registered_sid_database_lookup_outage_returns_503(
 
     monkeypatch.setattr(auth_deps.session_ledger, "is_active", ledger_unavailable)
     denied = await api_client.get(
-        f"{settings.API_V1_STR}/auth/me",
+        f"{settings.API_V1_STR}{path}",
         headers={"Authorization": f"Bearer {issued.json()['access_token']}"},
     )
     assert denied.status_code == status.HTTP_503_SERVICE_UNAVAILABLE, denied.text
@@ -457,6 +463,14 @@ async def test_both_bearer_pipelines_deny_malformed_principal(
         data={"username": email, "password": password},
     )
     assert issued.status_code == 200, issued.text
+    access = issued.json()["access_token"]
+    payload = security.decode_token(access)
+    assert payload is not None and payload["sub"] == str(uid)
+    async with AsyncSessionLocal() as db:
+        record = await db.get(AuthSession, uuid.UUID(payload["sid"]))
+        assert record is not None and record.user_id == uid
+        assert record.revoked_at is None
+
     fields = {
         "id": uid,
         "email": email,
@@ -471,12 +485,63 @@ async def test_both_bearer_pipelines_deny_malformed_principal(
     else:
         fields["role"] = "invalid-role"
 
+    lookups = 0
+
     async def malformed(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        nonlocal lookups
+        lookups += 1
         return SimpleNamespace(**fields)
 
     monkeypatch.setattr(auth_deps.user_crud, "get", malformed)
-    headers = {"Authorization": f"Bearer {issued.json()['access_token']}"}
-    for path in ("/auth/me", "/bookings/me"):
+    headers = {"Authorization": f"Bearer {access}"}
+    for expected_lookups, path in enumerate(("/auth/me", "/bookings/me"), start=1):
         response = await api_client.get(f"{settings.API_V1_STR}{path}", headers=headers)
         assert response.status_code == 401, (path, response.text)
+        assert response.json() == {"detail": "Token inválido o usuario no autorizado."}
         assert response.headers.get("www-authenticate") == "Bearer"
+        assert lookups == expected_lookups, path
+
+@pytest.mark.parametrize("path", ["/auth/me", "/bookings/me"])
+async def test_both_bearer_pipelines_recheck_signed_expiry_after_lookup(
+    api_client: httpx.AsyncClient,
+    persisted_auth_user: tuple[uuid.UUID, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """Move only the access predicate clock after the real User lookup."""
+    uid, email, password = persisted_auth_user
+    issued = await api_client.post(
+        f"{settings.API_V1_STR}/auth/token",
+        data={"username": email, "password": password},
+    )
+    assert issued.status_code == 200, issued.text
+    access = issued.json()["access_token"]
+    payload = security.decode_token(access)
+    assert payload is not None and payload["sub"] == str(uid)
+    expires = security.signed_expiry_datetime(payload["exp"])
+    assert expires is not None and expires > datetime.now(tz=UTC)
+    real_get = auth_deps.user_crud.get
+    lookup_reached = False
+
+    class AtExpiry(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return expires.astimezone(tz) if tz is not None else expires.replace(tzinfo=None)
+
+    async def expire_after_lookup(*args: object, **kwargs: object) -> User | None:
+        nonlocal lookup_reached
+        existing = await real_get(*args, **kwargs)
+        assert existing is not None and existing.id == uid
+        lookup_reached = True
+        monkeypatch.setattr(security, "datetime", AtExpiry)
+        return existing
+
+    monkeypatch.setattr(auth_deps.user_crud, "get", expire_after_lookup)
+    response = await api_client.get(
+        f"{settings.API_V1_STR}{path}",
+        headers={"Authorization": f"Bearer {access}"},
+    )
+    assert lookup_reached, "expiry rejection must follow the real User lookup"
+    assert response.status_code == 401, response.text
+    assert response.json() == {"detail": "Token inválido o usuario no autorizado."}
+    assert response.headers.get("www-authenticate") == "Bearer"
