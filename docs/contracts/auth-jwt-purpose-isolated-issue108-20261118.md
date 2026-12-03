@@ -100,3 +100,25 @@ Existing signed-session and schema evidence boundaries remain unchanged.
 The [IR022 original](https://github.com/mauedgar/ts-execution-transport/blob/55b305ef5cdf76cf4bf5b6cc9d4141a290f38ae2/results/FITFLOW-PR118-IR022-S03-PARITY-REPAIR-20261129-001/ORIGINAL.md)
 is preserved. Successor native CI and applicable independent review remain
 required.
+
+## Control 017 — teacher private directory boundary
+
+The full private TeacherWithRelations collection GET /teachers/ is
+administrator-only. A teacher retains self GET/PUT by persisted profile
+ownership and the public catalog GET /teachers/public and public detail.
+No change to unrelated operational schedules or public schemas is implied.
+This aligns collection authorization with the existing private admin/self
+schema boundary and preserves the response shape for administrators.
+The collection explicitly loads schedules and their gym_class and teacher
+relations; the owner detail/PUT loader already provides those relations.
+
+The negative HTTP tests check denied writes before an authorized overwrite,
+ignore undeclared ownership/role/state fields, and reject deleted profiles.
+A separate synthetic nonempty schedule exercises collection and owner
+detail/update serialization with a fresh HTTP session and bounded fixture
+cleanup. No retained data is used. CRUD update commits before refresh and
+response projection; a later failure is not proof of no mutation. The
+existing profile deletion and schedule visibility rules are preserved;
+no new active-profile or nested-schedule filtering policy is introduced.
+The IR024 partial original is preserved separately, not reclassified as
+complete. Successor native CI and independent review remain required.

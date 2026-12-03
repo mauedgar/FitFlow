@@ -26,6 +26,7 @@ from app.crud.crud_class_schedule import class_schedule
 from app.crud.crud_class_session import class_session
 from app.crud.crud_teacher import teacher
 from app.crud.crud_user import user as user_crud
+from app.db.models.class_schedule import ClassSchedule
 from app.db.models.teacher import Teacher
 from app.db.models.user import User
 from app.db.session import get_async_session
@@ -108,22 +109,21 @@ async def read_teachers(
     db: Annotated[AsyncSession, Depends(get_async_session)],
     skip: int = 0,
     limit: int = 100,
-    current_user: Annotated[User, Depends(require_admin_or_teacher)],  # noqa: ARG001
+    current_user: Annotated[User, Depends(require_admin)],  # noqa: ARG001
 ) -> list[TeacherWithRelations]:
-    """Lista profesores en versión operativa (privada).
+    """Directorio privado de administración, no un catálogo de profesores.
 
-    Incluye:
-        • Datos completos del profesor.
-        • Horarios asociados (`class_schedules`) mediante `selectinload`.
-    Usado en:
-        • Panel administrativo.
-        • Vistas internas de gestión de profesores.
+    Los profesores acceden a su propio perfil privado por ID y al catálogo
+    público sin datos sensibles por /public.
     """
     teachers = await teacher.get_multi(
         db=db,
         skip=skip,
         limit=limit,
-        options=[selectinload(Teacher.class_schedules)], # pyright: ignore[reportArgumentType]
+        options=[
+            selectinload(Teacher.class_schedules).selectinload(ClassSchedule.gym_class),
+            selectinload(Teacher.class_schedules).selectinload(ClassSchedule.teacher),
+        ],
     )
 
     return [TeacherWithRelations.model_validate(t) for t in teachers]

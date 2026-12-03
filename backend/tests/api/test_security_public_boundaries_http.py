@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from dataclasses import dataclass
 from types import SimpleNamespace
 from sqlalchemy.engine import make_url
@@ -29,7 +29,7 @@ from auth_session_test_helpers import (
     require_postgres15_test_service, staged_access,
 )
 from app.core.security import create_access_token, decode_token
-from app.db.models import Client, GymClass, Teacher, User
+from app.db.models import ClassSchedule, Client, GymClass, Teacher, User
 from app.db.session import AsyncSessionLocal, engine
 
 pytestmark = [pytest.mark.api, pytest.mark.integration, pytest.mark.asyncio]
@@ -596,11 +596,30 @@ async def test_teacher_private_get_put_bind_persisted_profile_owner(
         params={"teacher_id": str(own_id)}, json={"bio": "must not write"},
     )
     assert denied.status_code == 403, denied.text
+    # Observe the denied writes before a successful overwrite can hide them.
+    async with AsyncSessionLocal() as db:
+        stored = await db.get(Teacher, own_id)
+        assert stored is not None and stored.bio is None
     updated = await api_client.put(
-        own, headers=profile_actors.headers("teacher"), json={"bio": "owned update"},
+        own, headers=profile_actors.headers("teacher"),
+        json={
+            "bio": "owned update",
+            "id": str(other_id),
+            "user_id": str(profile_actors.user_ids["peer"]),
+            "role": "admin",
+            "active": False,
+            "deleted_at": datetime.now(tz=UTC).isoformat(),
+        },
     )
     assert updated.status_code == 200, updated.text
     assert updated.json()["bio"] == "owned update"
+    assert updated.json()["id"] == str(own_id)
+    async with AsyncSessionLocal() as db:
+        stored = await db.get(Teacher, own_id)
+        account = await db.get(User, profile_actors.user_ids["teacher"])
+        assert stored is not None and stored.user_id == profile_actors.user_ids["teacher"]
+        assert stored.active is True and stored.deleted_at is None
+        assert account is not None and account.role == UserRole.teacher
     peer = await api_client.get(other, headers=profile_actors.headers("admin"))
     assert peer.status_code == 200, peer.text
     assert peer.json()["id"] == str(other_id) and peer.json()["bio"] is None
@@ -609,6 +628,110 @@ async def test_teacher_private_get_put_bind_persisted_profile_owner(
     )
     assert admin_update.status_code == 200, admin_update.text
     assert admin_update.json()["bio"] == "admin update"
+    # Existing nondeleted-profile contract, not a new active-profile policy.
+    async with AsyncSessionLocal() as db:
+        stored = await db.get(Teacher, other_id)
+        assert stored is not None
+        stored.deleted_at = datetime.now(tz=UTC)
+        await db.commit()
+    for name, expected in (("peer", 403), ("admin", 404)):
+        denied = await api_client.get(other, headers=profile_actors.headers(name))
+        assert denied.status_code == expected, denied.text
+        denied = await api_client.put(
+            other, headers=profile_actors.headers(name), json={"bio": "deleted write"},
+        )
+        assert denied.status_code == expected, denied.text
+    async with AsyncSessionLocal() as db:
+        stored = await db.get(Teacher, other_id)
+        assert stored is not None and stored.bio == "admin update"
+
+
+async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedules(
+    api_client: httpx.AsyncClient, profile_actors: ProfileActors,
+) -> None:
+    """A private list cannot bypass detail ownership; exercise real nested ORM."""
+    owner_id = profile_actors.profile_ids["teacher"]
+    peer_id = profile_actors.profile_ids["peer"]
+    marker = uuid.uuid4().hex
+    gym_class = GymClass(
+        id=uuid.uuid4(), name=f"Teacher directory {marker}",
+        description="Synthetic nested directory regression",
+        activity_type=ActivityType.group_class,
+        duration_minutes=60, default_capacity=8,
+    )
+    schedule = ClassSchedule(
+        id=uuid.uuid4(), gym_class_id=gym_class.id, teacher_id=owner_id,
+        rrule="RRULE:FREQ=DAILY;COUNT=1", start_date=date.today(),
+        start_time=time(10, 0), duration_minutes=60, capacity=8,
+    )
+    owned_class_ids: tuple[uuid.UUID, ...] = ()
+    owned_schedule_ids: tuple[uuid.UUID, ...] = ()
+    try:
+        async with AsyncSessionLocal() as db:
+            owner = await db.get(Teacher, owner_id)
+            peer = await db.get(Teacher, peer_id)
+            assert owner is not None and peer is not None
+            owner.cuil = f"synthetic-cuil-{marker}"
+            owner.document_number = f"synthetic-doc-{marker}"
+            owner.address = f"synthetic-address-{marker}"
+            owner.medical_fit_url = f"https://example.com/synthetic/{marker}"
+            db.add(gym_class)
+            await db.flush()
+            owned_class_ids = (gym_class.id,)
+            db.add(schedule)
+            await db.flush()
+            owned_schedule_ids = (schedule.id,)
+            await db.commit()
+        # Separate HTTP requests after the seeding session closes.
+        for name in ("teacher", "peer", "client"):
+            denied = await api_client.get(
+                f"{API}/teachers/", headers=profile_actors.headers(name),
+            )
+            assert denied.status_code == 403, denied.text
+        guest = await api_client.get(f"{API}/teachers/")
+        assert guest.status_code == 401, guest.text
+        assert guest.headers.get("WWW-Authenticate") == "Bearer"
+        directory = await api_client.get(
+            f"{API}/teachers/", params={"limit": 10000},
+            headers=profile_actors.headers("admin"),
+        )
+        assert directory.status_code == 200, directory.text
+        by_id = {row["id"]: row for row in directory.json()}
+        assert str(peer_id) in by_id
+        own = by_id[str(owner_id)]
+        assert own["cuil"] == f"synthetic-cuil-{marker}"
+        assert own["document_number"] == f"synthetic-doc-{marker}"
+        nested = next(row for row in own["class_schedules"] if row["id"] == str(schedule.id))
+        assert nested["gym_class"]["id"] == str(gym_class.id)
+        assert nested["teacher"]["id"] == str(owner_id)
+        detail = await api_client.get(
+            f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
+        )
+        assert detail.status_code == 200, detail.text
+        assert any(row["id"] == str(schedule.id) for row in detail.json()["class_schedules"])
+        updated = await api_client.put(
+            f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
+            json={"bio": "nested owner update"},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["bio"] == "nested owner update"
+        assert any(row["id"] == str(schedule.id) for row in updated.json()["class_schedules"])
+        public = await api_client.get(
+            f"{API}/teachers/{owner_id}/public", headers=profile_actors.headers("peer"),
+        )
+        assert public.status_code == 200, public.text
+        assert public.json()["id"] == str(owner_id)
+        private_keys = {"cuil", "document_number", "address", "medical_fit_url"}
+        assert private_keys.isdisjoint(public.json())
+        public_list = await api_client.get(f"{API}/teachers/public")
+        assert public_list.status_code == 200, public_list.text
+        assert all(private_keys.isdisjoint(row) for row in public_list.json())
+    finally:
+        if owned_class_ids or owned_schedule_ids:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=(), class_schedule_ids=owned_schedule_ids,
+                gym_class_ids=owned_class_ids,
+            ))
 
 
 async def test_fractional_access_expiration_denied_by_both_bearer_pipelines(
