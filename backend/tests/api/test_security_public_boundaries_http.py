@@ -704,18 +704,27 @@ async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedule
         nested = next(row for row in own["class_schedules"] if row["id"] == str(schedule.id))
         assert nested["gym_class"]["id"] == str(gym_class.id)
         assert nested["teacher"]["id"] == str(owner_id)
-        detail = await api_client.get(
-            f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
-        )
-        assert detail.status_code == 200, detail.text
-        assert any(row["id"] == str(schedule.id) for row in detail.json()["class_schedules"])
-        updated = await api_client.put(
-            f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
-            json={"bio": "nested owner update"},
-        )
-        assert updated.status_code == 200, updated.text
-        assert updated.json()["bio"] == "nested owner update"
-        assert any(row["id"] == str(schedule.id) for row in updated.json()["class_schedules"])
+        # Preserve the positive HTTP contract but surface the original ASGI
+        # exception if nested serialization fails (disposable fixture only).
+        # Do not retry a PUT after an uncertain response or commit.
+        from app.main import app
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=True),
+            base_url="http://fitflow.test",
+        ) as diagnostic_client:
+            detail = await diagnostic_client.get(
+                f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
+            )
+            assert detail.status_code == 200, detail.text
+            assert any(row["id"] == str(schedule.id) for row in detail.json()["class_schedules"])
+            updated = await diagnostic_client.put(
+                f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
+                json={"bio": "nested owner update"},
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["bio"] == "nested owner update"
+            assert any(row["id"] == str(schedule.id) for row in updated.json()["class_schedules"])
         public = await api_client.get(
             f"{API}/teachers/{owner_id}/public", headers=profile_actors.headers("peer"),
         )
