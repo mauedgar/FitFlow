@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.crud.base import CRUDBase
 from app.db.models.class_schedule import ClassSchedule
@@ -62,12 +62,15 @@ class CRUDTeacher(CRUDBase[Teacher, TeacherCreate, TeacherUpdate]):
         )
         if owner_user_id is not None:
             stmt = stmt.where(Teacher.user_id == owner_user_id)
+        # The nested schedule.teacher points back to the same Teacher identity.
+        # Load the full private projection in one statement rather than
+        # refreshing that identity again through a secondary select-in query.
         stmt = stmt.options(
-            selectinload(Teacher.class_schedules).selectinload(ClassSchedule.gym_class),
-            selectinload(Teacher.class_schedules).selectinload(ClassSchedule.teacher),
+            joinedload(Teacher.class_schedules).joinedload(ClassSchedule.gym_class),
+            joinedload(Teacher.class_schedules).joinedload(ClassSchedule.teacher),
         ).execution_options(populate_existing=True)
         result = await db.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.unique().scalar_one_or_none()
 
     # ------------------------------------------------------------------ #
     # Búsquedas específicas

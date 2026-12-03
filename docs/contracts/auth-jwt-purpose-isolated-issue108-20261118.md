@@ -110,7 +110,16 @@ No change to unrelated operational schedules or public schemas is implied.
 This aligns collection authorization with the existing private admin/self
 schema boundary and preserves the response shape for administrators.
 The collection explicitly loads schedules and their gym_class and teacher
-relations; the owner detail/PUT loader already provides those relations.
+relations. The owner detail/PUT loader obtains the complete projection in
+one joined query with result uniquing and populate_existing, preserving
+the exact persisted ownership and nondeleted predicates. The diagnostic
+run 47227588110 (job 144686030394) established that the previous loader
+could leave class_schedules unavailable under lazy="raise" despite its
+declared eager options. The joined query avoids a secondary select-in
+refresh of the same Teacher identity through schedule.teacher; this
+mechanism is a repair hypothesis pending native successor validation.
+The original failed runs remain terminal; the positive GET/PUT regression
+and its exception diagnostics are retained.
 
 The negative HTTP tests check denied writes before an authorized overwrite,
 ignore undeclared ownership/role/state fields, and reject deleted profiles.
