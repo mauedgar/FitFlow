@@ -22,14 +22,14 @@ from fastapi import status
 from sqlalchemy import func, select
 
 from app.core.config import settings
-from app.core.enums import ActivityType, UserRole
+from app.core.enums import ActivityType, BookingStatus, ClassSessionStatus, UserRole
 from auth_session_test_helpers import (
     capture_http_creations, cleanup_synthetic_fixture, committed_access, finish_synthetic_cleanup,
     require_local_test_database, require_local_test_redis,
     require_postgres15_test_service, staged_access,
 )
 from app.core.security import create_access_token, decode_token
-from app.db.models import ClassSchedule, Client, GymClass, Teacher, User
+from app.db.models import Booking, ClassSchedule, ClassSession, Client, GymClass, Teacher, User
 from app.db.session import AsyncSessionLocal, engine
 
 pytestmark = [pytest.mark.api, pytest.mark.integration, pytest.mark.asyncio]
@@ -571,6 +571,157 @@ async def test_self_profile_and_stats_resolve_authenticated_account(
         assert stats.json()["total_bookings"] == 0
         assert stats.json()["upcoming_bookings"] == 0
         assert stats.json()["total_classes_taught"] == 0
+
+
+async def test_self_profile_and_populated_stats_isolate_owners_and_deleted_profiles(
+    api_client: httpx.AsyncClient,
+) -> None:
+    """Discriminate real owned counters, profile exclusion and bearer admission."""
+    await require_postgres15_test_service()
+    marker = uuid.uuid4().hex
+    now = datetime.now(tz=UTC)
+    roles = {
+        "client_a": UserRole.client, "client_b": UserRole.client,
+        "teacher_a": UserRole.teacher, "teacher_b": UserRole.teacher,
+    }
+    accounts = {
+        name: User(
+            id=uuid.uuid4(), email=f"stats-{marker}-{name}@example.com",
+            hashed_password="synthetic-no-login", role=role, active=True,
+        )
+        for name, role in roles.items()
+    }
+    profiles = {
+        name: (Client if role == UserRole.client else Teacher)(
+            id=uuid.uuid4(), user_id=accounts[name].id,
+            first_name=f"Synthetic {name}", last_name=marker,
+        )
+        for name, role in roles.items()
+    }
+    gym_class = GymClass(
+        id=uuid.uuid4(), name=f"Self stats {marker}",
+        description="Synthetic owned statistics regression",
+        activity_type=ActivityType.group_class,
+        duration_minutes=60, default_capacity=8,
+    )
+    schedules = [
+        ClassSchedule(
+            id=uuid.uuid4(), gym_class_id=gym_class.id,
+            teacher_id=profiles[name].id,
+            rrule="RRULE:FREQ=DAILY;COUNT=7",
+            start_date=(now - timedelta(days=3)).date(),
+            start_time=time(10 + index, 0), duration_minutes=60, capacity=8,
+        )
+        for index, name in enumerate(("teacher_a", "teacher_a", "teacher_b"))
+    ]
+    sessions = [
+        ClassSession(
+            id=uuid.uuid4(), class_schedule_id=schedules[index].id,
+            starts_at=starts, ends_at=starts + timedelta(hours=1),
+            capacity_snapshot=8, status=ClassSessionStatus.scheduled,
+        )
+        for index, starts in enumerate(
+            (now - timedelta(days=2), now + timedelta(days=2), now - timedelta(days=1))
+        )
+    ]
+    bookings = [
+        Booking(
+            client_id=profiles[name].id, class_session_id=sessions[index].id,
+            status=BookingStatus.confirmed,
+        )
+        for name, index in (("client_a", 0), ("client_a", 1), ("client_b", 2))
+    ]
+    owned_users: tuple[uuid.UUID, ...] = ()
+    owned_classes: tuple[uuid.UUID, ...] = ()
+    owned_schedules: tuple[uuid.UUID, ...] = ()
+    owned_sessions: tuple[uuid.UUID, ...] = ()
+    expected = {
+        "client_a": (2, 1, 0), "client_b": (1, 0, 0),
+        "teacher_a": (0, 0, 2), "teacher_b": (0, 0, 1),
+    }
+    peers = {
+        "client_a": "client_b", "client_b": "client_a",
+        "teacher_a": "teacher_b", "teacher_b": "teacher_a",
+    }
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add_all(list(accounts.values()))
+            await db.flush()
+            owned_users = tuple(account.id for account in accounts.values())
+            db.add_all(list(profiles.values()))
+            await db.flush()
+            db.add(gym_class)
+            await db.flush()
+            owned_classes = (gym_class.id,)
+            db.add_all(schedules)
+            await db.flush()
+            owned_schedules = tuple(row.id for row in schedules)
+            db.add_all(sessions)
+            await db.flush()
+            owned_sessions = tuple(row.id for row in sessions)
+            db.add_all(bookings)
+            tokens = {
+                name: staged_access(db, account.id, roles[name].value)
+                for name, account in accounts.items()
+            }
+            await db.commit()
+
+        async def assert_self(name: str, *, deleted: bool = False) -> None:
+            query = {"user_id": str(accounts[peers[name]].id)}
+            headers = {"Authorization": f"Bearer {tokens[name]}"}
+            profile = await api_client.get(
+                f"{API}/users/me", params=query, headers=headers,
+            )
+            assert profile.status_code == 200, profile.text
+            data = profile.json()
+            assert data["id"] == str(accounts[name].id)
+            subtype = roles[name].value
+            other_subtype = "teacher" if subtype == "client" else "client"
+            assert data[other_subtype] is None
+            if deleted:
+                assert data[subtype] is None
+            else:
+                assert data[subtype]["id"] == str(profiles[name].id)
+            response = await api_client.get(
+                f"{API}/users/me/stats", params=query, headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            stats = response.json()
+            assert stats["id"] == str(accounts[name].id)
+            assert (
+                stats["total_bookings"], stats["upcoming_bookings"],
+                stats["total_classes_taught"],
+            ) == ((0, 0, 0) if deleted else expected[name])
+
+        for name in roles:
+            await assert_self(name)
+        # The active accounts remain valid and their populated dependent rows
+        # remain in place: only the soft-deleted profile must be excluded.
+        async with AsyncSessionLocal() as db:
+            for name, model in (("client_a", Client), ("teacher_a", Teacher)):
+                row = await db.get(model, profiles[name].id)
+                assert row is not None
+                row.deleted_at = now
+            await db.commit()
+        await assert_self("client_a", deleted=True)
+        await assert_self("teacher_a", deleted=True)
+        await assert_self("client_b")
+        await assert_self("teacher_b")
+        for endpoint in ("me", "me/stats"):
+            for headers in ({}, {"Authorization": "Bearer invalid-token"}):
+                denied = await api_client.get(
+                    f"{API}/users/{endpoint}",
+                    params={"user_id": str(accounts["client_b"].id)},
+                    headers=headers,
+                )
+                assert denied.status_code == 401, denied.text
+                assert denied.headers.get("WWW-Authenticate") == "Bearer"
+    finally:
+        if owned_users:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=owned_users, class_session_ids=owned_sessions,
+                class_schedule_ids=owned_schedules, gym_class_ids=owned_classes,
+            ))
 
 
 async def test_teacher_private_get_put_bind_persisted_profile_owner(

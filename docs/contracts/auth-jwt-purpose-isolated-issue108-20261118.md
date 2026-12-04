@@ -137,3 +137,19 @@ existing profile deletion and schedule visibility rules are preserved;
 no new active-profile or nested-schedule filtering policy is introduced.
 The IR024 partial original is preserved separately, not reclassified as
 complete. Successor native CI and independent review remain required.
+
+## Control 017 — populated self-profile/statistics regression
+
+The S05 successor adds a disposable PostgreSQL HTTP regression with two
+distinct client accounts and two distinct teacher accounts. The client
+counters discriminate past and future bookings (2/1 vs 1/0), and teacher
+counters discriminate assigned schedules (2 vs 1). An unrelated populated
+account identifier cannot select another owner's projection or counters.
+Active accounts with soft-deleted profiles and existing dependent rows
+must return absent subtypes and zero counters; their peers remain unchanged.
+Both self endpoints reject absent and malformed bearer credentials.
+Only actual flushed fixture root identities enter the bounded cleanup;
+the original cleanup is joined before returning. No counting definition,
+authorization policy, schema, production data, or runtime code is changed.
+IR027 native partial is preserved; successor validation and independent
+review are required.
