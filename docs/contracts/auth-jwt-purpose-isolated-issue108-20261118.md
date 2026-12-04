@@ -117,15 +117,21 @@ run 47227588110 (job 144686030394) established that the previous loader
 could leave class_schedules unavailable under lazy="raise" despite its
 declared eager options. The joined query avoids a secondary select-in
 refresh of the same Teacher identity through schedule.teacher; this
-mechanism is a repair hypothesis pending native successor validation.
+mechanism remains a repair hypothesis; native baseline run 47228624605
+(backend job 144689608170) observed 511 passing tests on successor
+768035928a70586276e84a8d912f5ad31c68504d, including the nested GET/PUT
+regression. This validates the tested behavior, not the internal causal
+mechanism or a different candidate.
 The original failed runs remain terminal; the positive GET/PUT regression
 and its exception diagnostics are retained.
 
 The negative HTTP tests check denied writes before an authorized overwrite,
 ignore undeclared ownership/role/state fields, and reject deleted profiles.
-A separate synthetic nonempty schedule exercises collection and owner
-detail/update serialization with a fresh HTTP session and bounded fixture
-cleanup. No retained data is used. CRUD update commits before refresh and
+The successor strengthens the regression with two synthetic schedules,
+exact nested identities and multiplicity on collection and owner GET/PUT,
+immediate persisted checks of both denied-write targets, and a fresh
+persisted bio read after authorized PUT. The fixture retains bounded
+owned-ID cleanup. Native validation of this new test delta remains required. No retained data is used. CRUD update commits before refresh and
 response projection; a later failure is not proof of no mutation. The
 existing profile deletion and schedule visibility rules are preserved;
 no new active-profile or nested-schedule filtering policy is introduced.

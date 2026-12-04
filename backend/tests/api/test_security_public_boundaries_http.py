@@ -598,8 +598,9 @@ async def test_teacher_private_get_put_bind_persisted_profile_owner(
     assert denied.status_code == 403, denied.text
     # Observe the denied writes before a successful overwrite can hide them.
     async with AsyncSessionLocal() as db:
-        stored = await db.get(Teacher, own_id)
-        assert stored is not None and stored.bio is None
+        for target_id in (own_id, other_id):
+            stored = await db.get(Teacher, target_id)
+            assert stored is not None and stored.bio is None
     updated = await api_client.put(
         own, headers=profile_actors.headers("teacher"),
         json={
@@ -664,6 +665,22 @@ async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedule
         rrule="RRULE:FREQ=DAILY;COUNT=1", start_date=date.today(),
         start_time=time(10, 0), duration_minutes=60, capacity=8,
     )
+    second_schedule = ClassSchedule(
+        id=uuid.uuid4(), gym_class_id=gym_class.id, teacher_id=owner_id,
+        rrule="RRULE:FREQ=DAILY;COUNT=1", start_date=date.today(),
+        start_time=time(11, 0), duration_minutes=60, capacity=8,
+    )
+    expected_schedule_ids = {str(schedule.id), str(second_schedule.id)}
+
+    def assert_nested_projection(profile: dict) -> None:
+        assert profile["id"] == str(owner_id)
+        rows = profile["class_schedules"]
+        assert len(rows) == len(expected_schedule_ids)
+        assert {row["id"] for row in rows} == expected_schedule_ids
+        for row in rows:
+            assert row["gym_class"]["id"] == str(gym_class.id)
+            assert row["teacher"]["id"] == str(owner_id)
+
     owned_class_ids: tuple[uuid.UUID, ...] = ()
     owned_schedule_ids: tuple[uuid.UUID, ...] = ()
     try:
@@ -681,6 +698,9 @@ async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedule
             db.add(schedule)
             await db.flush()
             owned_schedule_ids = (schedule.id,)
+            db.add(second_schedule)
+            await db.flush()
+            owned_schedule_ids += (second_schedule.id,)
             await db.commit()
         # Separate HTTP requests after the seeding session closes.
         for name in ("teacher", "peer", "client"):
@@ -701,9 +721,7 @@ async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedule
         own = by_id[str(owner_id)]
         assert own["cuil"] == f"synthetic-cuil-{marker}"
         assert own["document_number"] == f"synthetic-doc-{marker}"
-        nested = next(row for row in own["class_schedules"] if row["id"] == str(schedule.id))
-        assert nested["gym_class"]["id"] == str(gym_class.id)
-        assert nested["teacher"]["id"] == str(owner_id)
+        assert_nested_projection(own)
         # Preserve the positive HTTP contract but surface the original ASGI
         # exception if nested serialization fails (disposable fixture only).
         # Do not retry a PUT after an uncertain response or commit.
@@ -717,14 +735,17 @@ async def test_teacher_private_directory_is_admin_only_and_loads_nested_schedule
                 f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
             )
             assert detail.status_code == 200, detail.text
-            assert any(row["id"] == str(schedule.id) for row in detail.json()["class_schedules"])
+            assert_nested_projection(detail.json())
             updated = await diagnostic_client.put(
                 f"{API}/teachers/{owner_id}", headers=profile_actors.headers("teacher"),
                 json={"bio": "nested owner update"},
             )
             assert updated.status_code == 200, updated.text
             assert updated.json()["bio"] == "nested owner update"
-            assert any(row["id"] == str(schedule.id) for row in updated.json()["class_schedules"])
+            assert_nested_projection(updated.json())
+        async with AsyncSessionLocal() as db:
+            persisted = await db.get(Teacher, owner_id)
+            assert persisted is not None and persisted.bio == "nested owner update"
         public = await api_client.get(
             f"{API}/teachers/{owner_id}/public", headers=profile_actors.headers("peer"),
         )
