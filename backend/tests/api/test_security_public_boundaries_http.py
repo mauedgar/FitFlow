@@ -620,8 +620,13 @@ async def test_self_profile_and_populated_stats_isolate_owners_and_deleted_profi
             starts_at=starts, ends_at=starts + timedelta(hours=1),
             capacity_snapshot=8, status=ClassSessionStatus.scheduled,
         )
-        for index, starts in enumerate(
-            (now - timedelta(days=2), now + timedelta(days=2), now - timedelta(days=1))
+        for index, starts in (
+            (0, now - timedelta(days=2)),
+            (1, now + timedelta(days=2)),
+            (2, now - timedelta(days=1)),
+            # A second, unreserved session on A's schedule must not increase
+            # total_classes_taught: count schedules, not concrete sessions.
+            (0, now + timedelta(days=1)),
         )
     ]
     bookings = [
@@ -660,6 +665,8 @@ async def test_self_profile_and_populated_stats_isolate_owners_and_deleted_profi
             await db.flush()
             owned_sessions = tuple(row.id for row in sessions)
             db.add_all(bookings)
+            await db.flush()
+            booking_ids = tuple(row.id for row in bookings)
             tokens = {
                 name: staged_access(db, account.id, roles[name].value)
                 for name, account in accounts.items()
@@ -693,6 +700,64 @@ async def test_self_profile_and_populated_stats_isolate_owners_and_deleted_profi
                 stats["total_classes_taught"],
             ) == ((0, 0, 0) if deleted else expected[name])
 
+        async def assert_persisted_fixture(*, deleted: bool = False) -> None:
+            # A fresh identity map and exact IDs distinguish exclusion from
+            # loss, reassignment or state changes of the dependent rows.
+            async with AsyncSessionLocal() as db:
+                for booking_id, original in zip(booking_ids, bookings, strict=True):
+                    stored_booking = await db.get(Booking, booking_id)
+                    assert stored_booking is not None
+                    assert (
+                        stored_booking.client_id, stored_booking.class_session_id,
+                        stored_booking.status, stored_booking.active,
+                        stored_booking.checked_in_at, stored_booking.cancelled_at,
+                    ) == (
+                        original.client_id, original.class_session_id,
+                        BookingStatus.confirmed, True, None, None,
+                    )
+                for schedule_id, original_schedule in zip(owned_schedules, schedules, strict=True):
+                    stored_schedule = await db.get(ClassSchedule, schedule_id)
+                    assert stored_schedule is not None
+                    assert (
+                        stored_schedule.teacher_id, stored_schedule.gym_class_id,
+                        stored_schedule.rrule, stored_schedule.start_date,
+                        stored_schedule.start_time, stored_schedule.capacity,
+                        stored_schedule.duration_minutes, stored_schedule.active,
+                        stored_schedule.deleted_at,
+                    ) == (
+                        original_schedule.teacher_id, gym_class.id,
+                        original_schedule.rrule, original_schedule.start_date,
+                        original_schedule.start_time, original_schedule.capacity,
+                        original_schedule.duration_minutes, True, None,
+                    )
+                for session_id, original_session in zip(owned_sessions, sessions, strict=True):
+                    stored_session = await db.get(ClassSession, session_id)
+                    assert stored_session is not None
+                    assert (
+                        stored_session.class_schedule_id, stored_session.starts_at,
+                        stored_session.ends_at, stored_session.capacity_snapshot,
+                        stored_session.status, stored_session.active, stored_session.deleted_at,
+                    ) == (
+                        original_session.class_schedule_id, original_session.starts_at,
+                        original_session.ends_at, original_session.capacity_snapshot,
+                        ClassSessionStatus.scheduled, True, None,
+                    )
+                for name, role in roles.items():
+                    stored_user = await db.get(User, accounts[name].id)
+                    assert stored_user is not None
+                    assert (stored_user.role, stored_user.active, stored_user.deleted_at) == (
+                        role, True, None,
+                    )
+                    model = Client if role == UserRole.client else Teacher
+                    stored_profile = await db.get(model, profiles[name].id)
+                    assert stored_profile is not None
+                    assert stored_profile.user_id == accounts[name].id
+                    assert stored_profile.active is True
+                    assert stored_profile.deleted_at == (
+                        now if deleted and name in ("client_a", "teacher_a") else None
+                    )
+
+        await assert_persisted_fixture()
         for name in roles:
             await assert_self(name)
         # The active accounts remain valid and their populated dependent rows
@@ -716,6 +781,7 @@ async def test_self_profile_and_populated_stats_isolate_owners_and_deleted_profi
                 )
                 assert denied.status_code == 401, denied.text
                 assert denied.headers.get("WWW-Authenticate") == "Bearer"
+        await assert_persisted_fixture(deleted=True)
     finally:
         if owned_users:
             await finish_synthetic_cleanup(cleanup_synthetic_fixture(

@@ -153,3 +153,21 @@ the original cleanup is joined before returning. No counting definition,
 authorization policy, schema, production data, or runtime code is changed.
 IR027 native partial is preserved; successor validation and independent
 review are required.
+
+### IR028 — strengthen the S05 regression oracles
+
+The fixture includes four concrete sessions across three schedules: teacher A
+has three sessions on two schedules, teacher B one on one. The extra session
+is unreserved; the existing client and teacher counter expectations remain
+unchanged. This distinguishes the existing schedule-count definition from
+a session-count substitution (ADV01).
+
+Exact flushed booking, schedule and session identities are checked in a fresh
+database session before HTTP requests and again after the profile soft-delete
+and all HTTP assertions, before cleanup. Owner associations, relevant state
+and fixture values must remain intact; all four users remain active and only
+the selected A profiles have the specified deletion timestamp (ADV02).
+The additional session is included in the existing exact-ID cleanup.
+IR028 A001 remains a terminal scoped source PASS with two advisories;
+this successor requires exact-subject CI and independent delta review.
+No runtime, schema or statistics definition changes are introduced.
