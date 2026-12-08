@@ -21,7 +21,7 @@ from auth_session_test_helpers import (
 from app.core.blacklist import BLACKLIST_PREFIX, blacklist_token
 from app.core.redis_client import get_redis_client
 from app.core.config import settings
-from app.core.token_store import REFRESH_PREFIX, store_refresh_token
+from app.core.token_store import REFRESH_PREFIX, is_refresh_token_valid, store_refresh_token
 from app.core.token_keys import legacy_jwt_key, opaque_jwt_key
 from app.core.enums import UserRole
 from app.db.models.auth_session import AuthSession
@@ -383,3 +383,138 @@ async def test_actual_disposable_redis_blacklist_preempts_registered_refresh(
         assert response.status_code == status.HTTP_401_UNAUTHORIZED, response.text
     finally:
         cleanup_redis_test_token(token)
+
+
+async def assert_ledger_guard_pair(
+    api_client: httpx.AsyncClient, access: str, status_code: int,
+    *, expected_user: uuid.UUID | None = None,
+) -> None:
+    for path in ("/auth/me", "/front-desk/classes"):
+        result = await api_client.get(
+            f"{settings.API_V1_STR}{path}", headers={"Authorization": f"Bearer {access}"},
+        )
+        assert result.status_code == status_code, (path, result.text)
+        if status_code == 200:
+            if path == "/auth/me":
+                assert expected_user is not None and result.json()["id"] == str(expected_user)
+            else:
+                assert isinstance(result.json(), list)
+        elif status_code == 401:
+            assert result.headers.get("www-authenticate") == "Bearer"
+
+
+async def test_both_http_guards_require_exact_live_owner_digest_and_family(
+    api_client: httpx.AsyncClient, subject: uuid.UUID,
+) -> None:
+    """Change one authoritative row condition at a time; compare eligible successes."""
+    async with _synthetic_subject() as other:
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(User).where(User.id.in_((subject, other))).values(
+                role=UserRole.front_desk,
+            ))
+            await db.commit()
+        live = await committed_access(subject, "front_desk")
+        foreign_live = await committed_access(other, "front_desk")
+        claims, foreign_claims = security.decode_token(live), security.decode_token(foreign_live)
+        assert claims is not None and foreign_claims is not None
+        assert claims["sub"] == str(subject) and foreign_claims["sub"] == str(other)
+        sid, foreign_sid = uuid.UUID(claims["sid"]), uuid.UUID(foreign_claims["sid"])
+        assert sid != foreign_sid
+        await assert_ledger_guard_pair(api_client, live, 200, expected_user=subject)
+        await assert_ledger_guard_pair(api_client, foreign_live, 200, expected_user=other)
+
+        wrong_owner = security.create_access_token({
+            "sub": str(subject), "sid": str(foreign_sid), "role": "front_desk",
+        })
+        assert security.is_access_token_payload(security.decode_token(wrong_owner))
+        await assert_ledger_guard_pair(api_client, wrong_owner, 401)
+
+        corrupt = "g" + uuid.uuid4().hex + uuid.uuid4().hex[:31]
+        assert len(corrupt) == 64
+        async with AsyncSessionLocal() as db:
+            row = await db.get(AuthSession, sid)
+            assert row is not None and row.user_id == subject and row.revoked_at is None
+            digest, expiry = row.refresh_digest, row.expires_at
+            assert expiry > datetime.now(tz=UTC)
+            row.refresh_digest = corrupt
+            await db.commit()
+        await assert_ledger_guard_pair(api_client, live, 401)
+        async with AsyncSessionLocal() as db:
+            row = await db.get(AuthSession, sid)
+            assert row is not None and row.user_id == subject
+            assert row.refresh_digest == corrupt and row.revoked_at is None
+            assert row.expires_at == expiry
+            row.refresh_digest = digest
+            await db.commit()
+        await assert_ledger_guard_pair(api_client, live, 200, expected_user=subject)
+
+        # Inject only persisted revocation state, not a mocked guard or fake ACK.
+        revoked = datetime.now(tz=UTC)
+        async with AsyncSessionLocal() as db:
+            row = await db.get(AuthSession, sid)
+            assert row is not None and row.user_id == subject
+            assert row.refresh_digest == digest and row.revoked_at is None
+            row.revoked_at = revoked
+            await db.commit()
+        await assert_ledger_guard_pair(api_client, live, 401)
+        await assert_ledger_guard_pair(api_client, foreign_live, 200, expected_user=other)
+        async with AsyncSessionLocal() as db:
+            row = await db.get(AuthSession, sid)
+            untouched = await db.get(AuthSession, foreign_sid)
+            assert row is not None and row.user_id == subject
+            assert row.revoked_at == revoked and row.expires_at == expiry
+            assert row.refresh_digest == digest
+            assert untouched is not None and untouched.user_id == other
+            assert untouched.revoked_at is None
+
+
+async def test_populated_legacy_redis_registry_cannot_replace_pg_family(
+    api_client: httpx.AsyncClient, redis_subject: uuid.UUID,
+) -> None:
+    """A live modern Redis refresh registration is not a durable family."""
+    subject = redis_subject
+    async with AsyncSessionLocal() as db:
+        await db.execute(update(User).where(User.id == subject).values(role=UserRole.front_desk))
+        await db.commit()
+    live = await committed_access(subject, "front_desk")
+    await assert_ledger_guard_pair(api_client, live, 200, expected_user=subject)
+    sid = uuid.uuid4()
+    refresh = security.create_refresh_token({"sub": str(subject), "sid": str(sid)})
+    access = security.create_access_token({
+        "sub": str(subject), "sid": str(sid), "role": "front_desk",
+    })
+    assert security.is_access_token_payload(security.decode_token(access))
+    async with AsyncSessionLocal() as db:
+        assert await db.get(AuthSession, sid) is None
+
+    require_local_test_redis()
+    redis = get_redis_client()
+    old = legacy_jwt_key(REFRESH_PREFIX, refresh)
+    new = opaque_jwt_key(REFRESH_PREFIX, refresh)
+    blacklist = f"{BLACKLIST_PREFIX}{refresh}"
+    assert redis.exists(old, new, blacklist) == 0
+    await assert_ledger_guard_pair(api_client, access, 401)
+    # Own only the exact synthetic keys after possible SET; an explicit NX
+    # rejection is not ownership and must not trigger deletion.
+    assert redis.exists(old, new, blacklist) == 0
+    cleanup_required = True
+    try:
+        created = redis.set(old, str(subject), ex=120, nx=True)
+        if created is None or created is False:
+            cleanup_required = False
+        assert created is True
+        assert redis.get(old) == str(subject) and redis.exists(new) == 0
+        assert is_refresh_token_valid(refresh)
+        await assert_ledger_guard_pair(api_client, access, 401)
+        denied = await api_client.post(
+            f"{settings.API_V1_STR}/auth/session/refresh", json={"refresh_token": refresh},
+        )
+        assert denied.status_code == 401, denied.text
+        assert "access_token" not in denied.text
+        await assert_ledger_guard_pair(api_client, live, 200, expected_user=subject)
+        async with AsyncSessionLocal() as db:
+            assert await db.get(AuthSession, sid) is None
+        assert redis.get(old) == str(subject) and redis.exists(new) == 0
+    finally:
+        if cleanup_required:
+            cleanup_redis_test_token(refresh)

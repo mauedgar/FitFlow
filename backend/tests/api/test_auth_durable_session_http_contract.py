@@ -4,14 +4,19 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 from jose import jwt
 
 import httpx
 import pytest
-from sqlalchemy import delete, update
-from auth_session_test_helpers import require_local_test_database
+from sqlalchemy import update
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    require_local_test_database, require_postgres15_test_service,
+)
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import security
 from app.core.config import settings
@@ -38,23 +43,21 @@ async def release_engine_pool() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
+    await require_postgres15_test_service()
     subject = uuid.uuid4()
     email = f"durable-login-{subject.hex}@example.com"
     password = "SyntheticModernSession!123"
-    async with AsyncSessionLocal() as db:
-        db.add(User(
-            id=subject, email=email,
-            hashed_password=security.get_password_hash(password),
-            role=UserRole.client, active=True,
-        ))
-        await db.commit()
     try:
+        async with AsyncSessionLocal() as db:
+            db.add(User(
+                id=subject, email=email,
+                hashed_password=security.get_password_hash(password),
+                role=UserRole.client, active=True,
+            ))
+            await db.commit()
         yield subject, email, password
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == subject))
-            await db.execute(delete(User).where(User.id == subject))
-            await db.commit()
+        await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(subject,)))
 
 
 async def new_session(client: httpx.AsyncClient, email: str, password: str) -> tuple[str, str]:
@@ -397,3 +400,137 @@ async def test_expired_signed_refresh_exact_ack_only_after_pg_commit(
     async with AsyncSessionLocal() as db:
         unchanged = await db.get(AuthSession, active_sid)
         assert unchanged is not None and unchanged.revoked_at is None
+
+
+@pytest.mark.parametrize("expired_side", ["signed", "persisted"])
+async def test_independent_signed_and_persisted_expiry_cutoffs(
+    api_client: httpx.AsyncClient, account: tuple[uuid.UUID, str, str],
+    expired_side: str,
+) -> None:
+    """Each expiry alone denies refresh/first revoke; both live allow both."""
+    uid, email, password = account
+    control_access, control_refresh = await new_session(api_client, email, password)
+    control_claims = security.decode_token(control_access)
+    assert control_claims is not None and control_claims["sub"] == str(uid)
+
+    now = datetime.now(tz=UTC)
+    signed_expiry = now + timedelta(minutes=-1 if expired_side == "signed" else 5)
+    pg_expiry = now + timedelta(minutes=-1 if expired_side == "persisted" else 5)
+    sid = uuid.uuid4()
+    refresh = jwt.encode(
+        {"sub": str(uid), "sid": str(sid), "token_use": "refresh",
+         "exp": int(signed_expiry.timestamp())},
+        settings.SECRET_KEY, algorithm=settings.ALGORITHM,
+    )
+    access = security.create_access_token(
+        {"sub": str(uid), "sid": str(sid), "role": "client"},
+        expires_delta=timedelta(minutes=5),
+    )
+    assert security.is_access_token_payload(security.decode_token(access))
+    assert security.is_modern_refresh_token_payload(
+        security.decode_token(refresh)
+    ) is (expired_side == "persisted")
+    digest = fingerprint(refresh)
+    async with AsyncSessionLocal() as db:
+        db.add(AuthSession(
+            id=sid, user_id=uid, refresh_digest=digest, expires_at=pg_expiry,
+        ))
+        await db.commit()
+
+    for suffix in ("refresh", "logout"):
+        denied = await api_client.post(
+            f"{settings.API_V1_STR}/auth/session/{suffix}",
+            json={"refresh_token": refresh},
+        )
+        assert denied.status_code == 401, (suffix, denied.text)
+        assert "access_token" not in denied.text
+    bearer = await api_client.get(
+        f"{settings.API_V1_STR}/auth/me", headers={"Authorization": f"Bearer {access}"},
+    )
+    assert bearer.status_code == (401 if expired_side == "persisted" else 200), bearer.text
+    async with AsyncSessionLocal() as db:
+        row = await db.get(AuthSession, sid)
+        assert row is not None and row.user_id == uid
+        assert row.refresh_digest == digest and row.expires_at == pg_expiry
+        assert row.revoked_at is None
+
+    live = await api_client.get(
+        f"{settings.API_V1_STR}/auth/me",
+        headers={"Authorization": f"Bearer {control_access}"},
+    )
+    assert live.status_code == 200 and live.json()["id"] == str(uid)
+    renewed = await api_client.post(
+        f"{settings.API_V1_STR}/auth/session/refresh",
+        json={"refresh_token": control_refresh},
+    )
+    assert renewed.status_code == 200, renewed.text
+    confirmed = await api_client.post(
+        f"{settings.API_V1_STR}/auth/session/logout",
+        json={"refresh_token": control_refresh},
+    )
+    assert confirmed.status_code == 204, confirmed.text
+
+
+@pytest.mark.parametrize("operation", ["register", "revoke"])
+async def test_double_transaction_failure_preserves_original_error_and_denies_http_ack(
+    api_client: httpx.AsyncClient, account: tuple[uuid.UUID, str, str],
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    """Exercise the real ledger exception paths with a test-owned session double."""
+    uid, email, password = account
+    original = SQLAlchemyError("synthetic primary commit failure")
+    cleanup = RuntimeError("synthetic secondary rollback failure")
+    double = AsyncMock(spec=AsyncSession)
+    double.commit.side_effect = original
+    double.rollback.side_effect = cleanup
+    observed: list[Exception] = []
+    real_register = auth_router.session_ledger.register
+    real_revoke = auth_router.session_ledger.revoke
+
+    async def register_double(
+        _db: AsyncSession, *, subject: uuid.UUID, refresh_token: str,
+    ) -> AuthSession:
+        try:
+            return await real_register(double, subject=subject, refresh_token=refresh_token)
+        except Exception as exc:
+            observed.append(exc)
+            raise
+
+    async def revoke_double(_db: AsyncSession, *, refresh_token: str) -> str:
+        try:
+            return await real_revoke(double, refresh_token=refresh_token)
+        except Exception as exc:
+            observed.append(exc)
+            raise
+
+    if operation == "register":
+        monkeypatch.setattr(auth_router.session_ledger, "register", register_double)
+        answer = await api_client.post(
+            f"{settings.API_V1_STR}/auth/session/token",
+            data={"username": email, "password": password},
+        )
+        double.add.assert_called_once()
+        detail = "Persistencia de sesiones no disponible."
+    else:
+        _access, refresh = await new_session(api_client, email, password)
+        claims = auth_router.session_ledger.signed_refresh_family(refresh)
+        assert claims is not None and claims[1] == uid
+        double.scalar.return_value = AuthSession(
+            id=claims[0], user_id=uid, refresh_digest=fingerprint(refresh),
+            expires_at=claims[2],
+        )
+        monkeypatch.setattr(auth_router.session_ledger, "revoke", revoke_double)
+        answer = await api_client.post(
+            f"{settings.API_V1_STR}/auth/session/logout",
+            json={"refresh_token": refresh},
+        )
+        double.scalar.assert_awaited_once()
+        detail = "Revocación durable no confirmada."
+
+    assert len(observed) == 1 and observed[0] is original
+    double.commit.assert_awaited_once()
+    double.rollback.assert_awaited_once()
+    assert answer.status_code == 503, answer.text
+    assert answer.json() == {"detail": detail}
+    assert "access_token" not in answer.text and "refresh_token" not in answer.text
+    # A double deliberately cannot establish a real COMMIT/rollback outcome.

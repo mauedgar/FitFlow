@@ -72,23 +72,30 @@ async function run() {
       console.error('CLIENT_SIGNUP_NAVIGATION_DIAGNOSTIC', JSON.stringify(browserState));
       throw error;
     }
-    const signed = await page.evaluate(async () => {
+    // Use the real shared browser client and keep its signed bearer in memory.
+    // Only boolean/status and the synthetic profile projection cross to Node.
+    const me = await page.evaluate(async () => {
       const api = (await import('/src/services/api.ts')).default;
       const header = api.defaults.headers.common.Authorization;
-      return typeof header === 'string' && header.startsWith('Bearer ')
-        ? header.slice(7) : null;
+      const hasSignedBearer = typeof header === 'string'
+        && header.startsWith('Bearer ') && header.length > 7;
+      if (!hasSignedBearer) return { hasSignedBearer, status: null, profile: null };
+      try {
+        const response = await api.get('/clients/me');
+        const { email, full_name, id } = response.data;
+        return { hasSignedBearer, status: response.status, profile: { email, full_name, id } };
+      } catch (error) {
+        // Never return the Axios error/config, which may hold the bearer.
+        return { hasSignedBearer, status: error?.response?.status ?? null, profile: null };
+      }
     });
-    assert.ok(signed, 'Login must hold a real signed access JWT in memory');
+    assert.ok(me.hasSignedBearer, 'Login must hold a real signed access JWT in memory');
     assert.equal(await page.evaluate(() => localStorage.getItem('access_token')), null,
       'Modern browser access must not persist in localStorage');
-    const me = await fetch(API + '/clients/me', {
-      headers: { Authorization: 'Bearer ' + signed },
-    });
-    assert.equal(me.status, 200, 'New client must own an accessible profile');
-    const profile = await me.json();
-    assert.equal(profile.email, email);
-    assert.equal(profile.full_name, fullName);
-    assert.ok(profile.id);
+    assert.equal(me.status, 200, 'New client must own an accessible profile via browser Axios');
+    assert.equal(me.profile.email, email);
+    assert.equal(me.profile.full_name, fullName);
+    assert.ok(me.profile.id);
 
     const duplicate = await context.newPage();
     await fillRegistration(duplicate, firstName, lastName, email);

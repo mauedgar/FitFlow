@@ -4,18 +4,22 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 
 from jose import jwt
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core import security
-from auth_session_test_helpers import require_local_test_database
+from auth_session_test_helpers import (
+    cancel_and_join_http_tasks, cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    require_local_test_database, require_postgres15_test_service,
+)
 from app.core.config import settings
 from app.core.enums import UserRole
+from app.crud import auth_session as session_ledger
 from app.crud.auth_session import (
     fingerprint, is_active, register, revoke, signed_refresh_family, signed_refresh_family_for_replay,
 )
@@ -39,6 +43,7 @@ async def release_pool() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def owner() -> AsyncIterator[uuid.UUID]:
+    await require_postgres15_test_service()
     owner_id = uuid.uuid4()
     try:
         async with AsyncSessionLocal() as db:
@@ -50,10 +55,7 @@ async def owner() -> AsyncIterator[uuid.UUID]:
             await db.commit()
         yield owner_id
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == owner_id))
-            await db.execute(delete(User).where(User.id == owner_id))
-            await db.commit()
+        await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(owner_id,)))
 
 
 def new_login(user: uuid.UUID) -> tuple[str, str]:
@@ -148,12 +150,13 @@ async def test_refresh_exclusive_row_lock_serializes_logout_and_preserves_bearer
             assert await is_active(normal_bearer, sid=sid, subject=str(owner))
             await normal_bearer.rollback()
         async with AsyncSessionLocal() as competing_logout:
-            with pytest.raises(DBAPIError):
+            with pytest.raises(DBAPIError) as blocked:
                 await competing_logout.scalar(
                     select(AuthSession)
                     .where(AuthSession.id == uuid.UUID(sid))
                     .with_for_update(nowait=True)
                 )
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
             await competing_logout.rollback()
         await minting.rollback()
 
@@ -240,3 +243,86 @@ async def test_durable_expiry_claims_fail_closed(exp: object) -> None:
     assert security.signed_expiry_datetime(exp) is None
     assert signed_refresh_family(signed) is None
     assert signed_refresh_family_for_replay(signed) is None
+
+
+async def test_refresh_rechecks_signed_expiry_after_real_row_lock_wait(
+    owner: uuid.UUID, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Witness the exact PG blocker, then advance only the decision clocks."""
+    sid = uuid.uuid4()
+    now = datetime.now(tz=UTC)
+    expiry = (now + timedelta(minutes=5)).replace(microsecond=0)
+    pg_expiry = now + timedelta(minutes=10)
+    signed = jwt.encode(
+        {"sub": str(owner), "sid": str(sid), "token_use": "refresh",
+         "exp": int(expiry.timestamp())},
+        settings.SECRET_KEY, algorithm=settings.ALGORITHM,
+    )
+    digest = fingerprint(signed)
+    async with AsyncSessionLocal() as db:
+        db.add(AuthSession(
+            id=sid, user_id=owner, refresh_digest=digest, expires_at=pg_expiry,
+        ))
+        await db.commit()
+        assert await is_active(db, sid=str(sid), subject=str(owner), refresh_token=signed)
+
+    started: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def refresh_waiter() -> bool:
+        async with AsyncSessionLocal() as db:
+            pid = await db.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            started.set_result(pid)
+            return await is_active(
+                db, sid=str(sid), subject=str(owner),
+                refresh_token=signed, for_update=True,
+            )
+
+    class AtExpiry(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return expiry.astimezone(tz) if tz is not None else expiry.replace(tzinfo=None)
+
+    async with AsyncSessionLocal() as holder:
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(holder_pid, int)
+        locked = await holder.scalar(
+            select(AuthSession).where(AuthSession.id == sid).with_for_update()
+        )
+        assert locked is not None and locked.user_id == owner
+        waiter = asyncio.create_task(refresh_waiter())
+        try:
+            async with asyncio.timeout(8):
+                waiter_pid = await asyncio.shield(started)
+                assert waiter_pid != holder_pid
+                while True:
+                    assert not waiter.done(), "refresh must be blocked by the exact row holder"
+                    blockers = await holder.scalar(
+                        text("SELECT pg_blocking_pids(CAST(:pid AS integer))"),
+                        {"pid": waiter_pid},
+                    )
+                    if holder_pid in blockers:
+                        break
+                    await asyncio.sleep(0.01)
+            # Initial signed validation has already reached the real locked SELECT.
+            # JOSE's real clock remains live, but both Product expiry predicates
+            # now observe the signed boundary; the persisted family is still live.
+            with monkeypatch.context() as clock:
+                clock.setattr(security, "datetime", AtExpiry)
+                clock.setattr(session_ledger, "datetime", AtExpiry)
+                await holder.rollback()
+                async with asyncio.timeout(8):
+                    assert await asyncio.shield(waiter) is False
+        finally:
+            try:
+                if holder.in_transaction():
+                    await holder.rollback()
+            finally:
+                await cancel_and_join_http_tasks((waiter,))
+
+    async with AsyncSessionLocal() as db:
+        row = await db.get(AuthSession, sid)
+        assert row is not None and row.user_id == owner
+        assert row.expires_at == pg_expiry and row.expires_at > expiry
+        assert row.refresh_digest == digest and row.revoked_at is None
+        assert await is_active(db, sid=str(sid), subject=str(owner), refresh_token=signed)
