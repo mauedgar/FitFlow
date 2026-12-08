@@ -90,7 +90,7 @@ async function run() {
       }
     });
     assert.ok(me.hasSignedBearer, 'Login must hold a real signed access JWT in memory');
-    assert.equal(await page.evaluate(() => localStorage.getItem('access_token')), null,
+    assert.equal(await page.evaluate(() => localStorage.getItem('access_token') === null), true,
       'Modern browser access must not persist in localStorage');
     assert.equal(me.status, 200, 'New client must own an accessible profile via browser Axios');
     assert.equal(me.profile.email, email);
