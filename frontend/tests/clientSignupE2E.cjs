@@ -53,12 +53,12 @@ async function run() {
     await page.getByLabel('Contraseña', { exact: true }).fill(password);
     const tokenResponse = page.waitForResponse((response) => {
       const request = response.request();
-      return response.url() === API + '/auth/token' && request.method() === 'POST';
+      return response.url() === API + '/auth/browser/token' && request.method() === 'POST';
     }, { timeout: 20000 });
     await page.getByRole('button', { name: 'Ingresar' }).click();
     const authResponse = await tokenResponse;
     assert.equal(authResponse.status(), 200,
-      'Newly registered client must be able to authenticate through real /auth/token');
+      'Newly registered client must authenticate with real HttpOnly session cookie');
 
     try {
       await page.waitForURL('**/home', { timeout: 10000 });
@@ -72,16 +72,30 @@ async function run() {
       console.error('CLIENT_SIGNUP_NAVIGATION_DIAGNOSTIC', JSON.stringify(browserState));
       throw error;
     }
-    const signed = await page.evaluate(() => localStorage.getItem('access_token'));
-    assert.ok(signed, 'Login must retain a real signed JWT');
-    const me = await fetch(API + '/clients/me', {
-      headers: { Authorization: 'Bearer ' + signed },
+    // Use the real shared browser client and keep its signed bearer in memory.
+    // Only boolean/status and the synthetic profile projection cross to Node.
+    const me = await page.evaluate(async () => {
+      const api = (await import('/src/services/api.ts')).default;
+      const header = api.defaults.headers.common.Authorization;
+      const hasSignedBearer = typeof header === 'string'
+        && header.startsWith('Bearer ') && header.length > 7;
+      if (!hasSignedBearer) return { hasSignedBearer, status: null, profile: null };
+      try {
+        const response = await api.get('/clients/me');
+        const { email, full_name, id } = response.data;
+        return { hasSignedBearer, status: response.status, profile: { email, full_name, id } };
+      } catch (error) {
+        // Never return the Axios error/config, which may hold the bearer.
+        return { hasSignedBearer, status: error?.response?.status ?? null, profile: null };
+      }
     });
-    assert.equal(me.status, 200, 'New client must own an accessible profile');
-    const profile = await me.json();
-    assert.equal(profile.email, email);
-    assert.equal(profile.full_name, fullName);
-    assert.ok(profile.id);
+    assert.ok(me.hasSignedBearer, 'Login must hold a real signed access JWT in memory');
+    assert.equal(await page.evaluate(() => localStorage.getItem('access_token') === null), true,
+      'Modern browser access must not persist in localStorage');
+    assert.equal(me.status, 200, 'New client must own an accessible profile via browser Axios');
+    assert.equal(me.profile.email, email);
+    assert.equal(me.profile.full_name, fullName);
+    assert.ok(me.profile.id);
 
     const duplicate = await context.newPage();
     await fillRegistration(duplicate, firstName, lastName, email);
