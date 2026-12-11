@@ -8,11 +8,14 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from jose import jwt
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core import security, browser_session
-from auth_session_test_helpers import require_local_test_database
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    require_local_test_database, require_postgres15_test_service,
+)
 from app.core.config import settings
 from app.core.enums import UserRole
 from app.db.models.auth_session import AuthSession
@@ -38,9 +41,11 @@ async def release_engine_pool() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
+    await require_postgres15_test_service()
     uid = uuid.uuid4()
     email = f"browser-cookie-{uid.hex}@example.com"
     password = "Cookie-Test-Synthetic-Only!"
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(
@@ -48,13 +53,13 @@ async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
                 hashed_password=security.get_password_hash(password),
                 role=UserRole.client, active=True,
             ))
+            await db.flush()
+            created = True
             await db.commit()
         yield uid, email, password
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == uid))
-            await db.execute(delete(User).where(User.id == uid))
-            await db.commit()
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(uid,)))
 
 
 def origin() -> dict[str, str]:
@@ -96,6 +101,7 @@ async def test_cookie_login_rehydrate_refresh_logout_and_replay_denial(
         headers={**origin(), "X-CSRF-Token": body["csrf_token"]},
     )
     assert renewed.status_code == 200, renewed.text
+    assert renewed.headers.get("Cache-Control") == "no-store"
     denied_csrf = await api_client.post(
         f"{settings.API_V1_STR}/auth/browser/logout", headers=origin(),
     )

@@ -6,8 +6,10 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from sqlalchemy import delete
-from auth_session_test_helpers import require_local_test_database
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    require_local_test_database, require_postgres15_test_service,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core import security
@@ -34,21 +36,23 @@ async def release_engine_pool() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
+    await require_postgres15_test_service()
     uid = uuid.uuid4()
     email = f"logout-modern-{uid.hex}@example.com"
     password = "SyntheticLogout!123"
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(id=uid, email=email,
                         hashed_password=security.get_password_hash(password),
                         role=UserRole.client, active=True))
+            await db.flush()
+            created = True
             await db.commit()
         yield uid, email, password
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == uid))
-            await db.execute(delete(User).where(User.id == uid))
-            await db.commit()
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(uid,)))
 
 
 async def login(client: httpx.AsyncClient, email: str, password: str) -> tuple[str, str]:
@@ -122,11 +126,14 @@ async def test_logout_rejects_other_owner_refresh(
     second = uuid.uuid4()
     other_email = f"logout-foreign-{second.hex}@example.com"
     other_password = "SyntheticForeign!123"
+    created_second = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(id=second, email=other_email,
                         hashed_password=security.get_password_hash(other_password),
                         role=UserRole.client, active=True))
+            await db.flush()
+            created_second = True
             await db.commit()
         access, _refresh = await login(api_client, email, password)
         _foreign_access, foreign_refresh = await login(api_client, other_email, other_password)
@@ -137,11 +144,10 @@ async def test_logout_rejects_other_owner_refresh(
             json={"refresh_token": foreign_refresh},
         )
         assert still_active.status_code == 200, still_active.text
+        assert still_active.headers.get("Cache-Control") == "no-store"
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == second))
-            await db.execute(delete(User).where(User.id == second))
-            await db.commit()
+        if created_second:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(second,)))
 
 
 async def test_logout_uncertain_ack_never_returns_false_204(

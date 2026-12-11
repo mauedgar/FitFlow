@@ -193,6 +193,7 @@ async def test_registered_refresh_uses_current_database_role(
               "password": "synthetic-only"},
     )
     assert logged.status_code == status.HTTP_200_OK, logged.text
+    assert logged.headers.get("Cache-Control") == "no-store"
     refresh = logged.json()["refresh_token"]
     async with AsyncSessionLocal() as db:
         await db.execute(update(User).where(User.id == subject).values(role=UserRole.teacher))
@@ -201,6 +202,7 @@ async def test_registered_refresh_uses_current_database_role(
         f"{settings.API_V1_STR}/auth/refresh", json={"refresh_token": refresh},
     )
     assert result.status_code == status.HTTP_200_OK, result.text
+    assert result.headers.get("Cache-Control") == "no-store"
     payload = security.decode_token(result.json()["access_token"])
     assert payload is not None and payload["role"] == UserRole.teacher.value
 

@@ -7,11 +7,12 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from sqlalchemy import delete, text
+from sqlalchemy import text
 
 from app.core import security
 from auth_session_test_helpers import (
-    committed_access, require_local_test_database, require_local_test_redis,
+    cleanup_synthetic_fixture, committed_access, finish_synthetic_cleanup,
+    require_local_test_database, require_local_test_redis,
 )
 from app.core.config import settings
 from app.core.token_keys import legacy_jwt_key, opaque_jwt_key
@@ -19,7 +20,6 @@ from app.core.token_store import (
     REFRESH_PREFIX, delete_refresh_token, is_refresh_token_valid, store_refresh_token,
 )
 from app.core.redis_client import get_redis_client
-from app.db.models.auth_session import AuthSession
 from app.db.models.user import User
 from app.db.session import AsyncSessionLocal, engine
 
@@ -52,6 +52,7 @@ async def subject(strict_disposable_services: None) -> AsyncIterator[uuid.UUID]:
         pg_version = int(await probe.scalar(text("SHOW server_version_num")))
     if not 150000 <= pg_version < 160000:
         raise RuntimeError("BLOCKED_PRECONDITION: PostgreSQL 15 test service required")
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(
@@ -59,13 +60,13 @@ async def subject(strict_disposable_services: None) -> AsyncIterator[uuid.UUID]:
                 hashed_password=security.get_password_hash("synthetic-only"),
                 active=True,
             ))
+            await db.flush()
+            created = True
             await db.commit()
         yield identifier
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(AuthSession).where(AuthSession.user_id == identifier))
-            await db.execute(delete(User).where(User.id == identifier))
-            await db.commit()
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(identifier,)))
 
 
 async def test_signed_registry_owner_and_opaque_positive_ttl(

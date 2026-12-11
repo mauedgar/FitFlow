@@ -171,3 +171,26 @@ The additional session is included in the existing exact-ID cleanup.
 IR028 A001 remains a terminal scoped source PASS with two advisories;
 this successor requires exact-subject CI and independent delta review.
 No runtime, schema or statistics definition changes are introduced.
+
+## Control 018 — login diagnostic confidentiality regression
+
+The existing API login aliases and browser-delegated durable login return a
+fixed public 503 for external lookup failures, never arbitrary exception text.
+Unexpected lookup failures retain HTTP 500 with a fixed public detail; login
+lookup and uncertain registration diagnostics do not include exception traces.
+No session credential is issued when registration is unconfirmed. Synthetic
+HTTP regressions distinguish redacted response/log output from exposed error
+text, and check no-store on successful API login and refresh and browser refresh.
+This is a bounded candidate repair, not evidence of an actual historical leak,
+not a change to token/ledger authority, and not a general logging or caching
+policy for all routes. Exact candidate validation and independent review remain
+required.
+
+Browser-cookie, Redis-registry and API-logout account fixtures reuse the
+existing PG15/local-test admission and owned-ID cleanup with terminal join.
+An account enters the cleanup write-set only after its INSERT flush succeeds
+and before COMMIT, including uncertain COMMIT outcomes. Cleanup checks exact
+owned roots and dependents; no retry or derivation of account authority from
+email, booking, or a failed INSERT. Redis version/CI-only guards remain.
+No new fixture subsystem, retained-data access, or claim of cleanup surviving
+abrupt worker termination is introduced.

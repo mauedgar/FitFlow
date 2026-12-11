@@ -50,14 +50,18 @@ async def login_for_tokens(
     try:
         user = await user_get_by_email(db=db, email=form_data.username)
     except ExternalServiceError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        logger.warning("API login dependency unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Persistencia de sesiones no disponible.",
+        ) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Persistencia de sesiones no disponible.",
         ) from exc
     except Exception as exc:
-        logger.exception("Unexpected get_by_email failure during login")
+        logger.error("Unexpected get_by_email failure during login")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error interno") from exc
 
     if (
@@ -87,7 +91,7 @@ async def login_for_tokens(
             db, subject=user.id, refresh_token=refresh_token,
         )
     except Exception as exc:
-        logger.exception("Durable API login registration not confirmed")
+        logger.error("Durable API login registration not confirmed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Persistencia de sesiones no disponible.",
@@ -161,9 +165,13 @@ async def create_durable_login(
     try:
         user = await user_get_by_email(db=db, email=form_data.username)
     except ExternalServiceError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        logger.warning("Durable login dependency unavailable")
+        raise HTTPException(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
+    except Exception as exc:
+        logger.error("Unexpected get_by_email failure during durable login")
+        raise HTTPException(status_code=500, detail="Error interno") from exc
     if (
         user is None
         or not user.active
@@ -187,7 +195,7 @@ async def create_durable_login(
             db, subject=user.id, refresh_token=refresh_token
         )
     except Exception as exc:
-        logger.exception("Durable login registration could not be confirmed")
+        logger.error("Durable login registration could not be confirmed")
         raise HTTPException(
             status_code=503, detail="Persistencia de sesiones no disponible."
         ) from exc
