@@ -454,10 +454,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   // HTTP 401 means durable revocation, never silently retry an invalid token.
   useEffect(() => {
     if (!token || !csrfToken) return;
-    let expiry: number;
-    try { expiry = jwtDecode<TokenPayload>(token).exp * 1000; }
+    let original: TokenPayload;
+    try { original = jwtDecode<TokenPayload>(token); }
     catch { return; }
-    if (!Number.isFinite(expiry)) return;
+    const expiry = original.exp * 1000;
+    if (!Number.isFinite(expiry) || !validFamily(original.sid)) return;
     const generation = getAuthSessionGeneration();
     const sharedEpoch = localStorage.getItem(SYNC_KEY);
     let cancelled = false;
@@ -478,6 +479,23 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         if (cancelled || generation !== getAuthSessionGeneration() ||
             localStorage.getItem(SYNC_KEY) !== sharedEpoch ||
             sessionStorage.getItem(PENDING_LOGOUT) === '1') return;
+        // An unchanged epoch is not proof that the HttpOnly cookie still
+        // represents this mounted identity. Never silently adopt a replacement
+        // family (or role/subject change) through background refresh.
+        let refreshed: TokenPayload | null = null;
+        try { refreshed = jwtDecode<TokenPayload>(session.access_token); }
+        catch { /* Malformed response cannot retain a mounted identity. */ }
+        if (!refreshed || refreshed.sid !== original.sid ||
+            refreshed.sub !== original.sub || refreshed.role !== original.role ||
+            !Number.isFinite(refreshed.exp) || refreshed.exp * 1000 <= Date.now()) {
+          advanceAuthSessionGeneration();
+          csrfRef.current = null;
+          setCsrfToken(null);
+          setToken(null);
+          decodeToken(null);
+          queryClient.clear();
+          return; // No cookie mutation, logout broadcast or fabricated ACK.
+        }
         csrfRef.current = session.csrf_token;
         setCsrfToken(session.csrf_token);
         setToken(session.access_token);
@@ -512,7 +530,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener("online", onOnline);
     };
-  }, [token, csrfToken, decodeToken]);
+  }, [token, csrfToken, decodeToken, queryClient]);
 
   const isAuthenticated = !!token && !!currentUser;
   const isClient = userRole === "client";

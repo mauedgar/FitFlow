@@ -291,3 +291,26 @@ Framework-generated validation errors, dependency-level denials outside these
 handlers and infrastructure errors are not certified by this bounded policy.
 All changes remain subject to exact-candidate validation and independent
 composition; no historical partial verdict is converted into PASS.
+
+## IR035 A01 and affected refresh context (candidate)
+
+The terminal unconfirmed UI describes the original operation, not the absence
+of all cookies. A replacement cookie can remain valid and block new login
+with 409. The UI offers a user-initiated full-page check of the current
+session through the existing root restoration path; it does not authorize
+another logout or promise immediate successful credentialed login. No new
+logout state, storage marker, credential transport or server API is introduced.
+The replacement-cookie regression now exercises actual 409 and explicit
+recovery, retaining the zero-recovery-POST/live-family assertions.
+
+Background refresh additionally compares the accepted mounted SID, subject
+and role with the returned access claims after existing generation/epoch
+checks. An unchanged epoch alone cannot authorize a replacement identity.
+Mismatch or invalid returned claims fences the local generation, clears
+bearer/CSRF and query cache, and leaves the actual cookie untouched; no logout
+POST, broadcast, or receipt is fabricated. Explicit session restoration is a
+separate existing route. A controlled direct API rotation to a different
+synthetic account with unchanged epoch exercises the actual refresh response
+and proves local rejection and live replacement family if the test passes.
+This is not a claim that ordinary browser traffic reaches that interleaving.
+These are source candidate changes, not new CI or independent acceptance.

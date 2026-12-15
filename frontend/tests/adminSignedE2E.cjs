@@ -209,7 +209,7 @@ async function verifyExpiredLogoutProofUnblocksWithoutFalseAck(browser) {
     await context.clearCookies();
     await first.unroute('**/auth/browser/logout');
     await first.getByRole('button', { name: 'Reintentar salida segura' }).click();
-    await first.getByText('La cookie de sesión ya no está disponible.', { exact: false }).waitFor();
+    await first.getByText('No pudimos confirmar la revocación de la sesión original.', { exact: false }).waitFor();
     assert.equal(await first.getByRole('button', { name: 'Ingresar' }).isDisabled(), false);
     // No false server ACK: abort-before-forwarding means original access
     // remains active in PG until its signed expiration.
@@ -458,7 +458,7 @@ async function verifyEarlierRealLogoutReceiptSurvivesLaterConfirmedFamily(browse
     await survivor.waitForFunction(() =>
       sessionStorage.getItem('fitflow_logout_pending') === null);
     assert.equal(await survivor.getByText(
-      'La cookie de sesión ya no está disponible.', { exact: false }).count(), 0,
+      'No pudimos confirmar la revocación de la sesión original.', { exact: false }).count(), 0,
     'A reloaded previous pending operation must recognize its real 204');
     assert.equal(await survivor.getByRole('button', { name: 'Ingresar' }).isDisabled(),
       false, 'Previously committed logout cannot regress to pending');
@@ -521,7 +521,7 @@ async function verifyCrossTabLogoutAckDominatesQueuedMissingProof(browser) {
       'A later missing proof 401 must not downgrade confirmed status');
     }
     assert.equal(await peer.getByText(
-      'La cookie de sesión ya no está disponible.', { exact: false }).count(), 0,
+      'No pudimos confirmar la revocación de la sesión original.', { exact: false }).count(), 0,
     'A peer must not show expired-unconfirmed after a real PG ACK');
     const revoked = await fetch(API + '/auth/me', {
       headers: { Authorization: 'Bearer ' + oldAccess },
@@ -623,9 +623,9 @@ async function verifyDistinctPendingLogoutPreservesOriginalReceipt(browser) {
     assert.equal(receipt.last, original, 'Only the exact original HTTP204 is confirmed');
     assert.ok(receipt.history.includes(original));
     assert.ok(!receipt.history.includes(foreign), 'No invented ACK for another operation');
-    assert.equal(await origin.getByText('La cookie de sesión ya no está disponible.',
+    assert.equal(await origin.getByText('No pudimos confirmar la revocación de la sesión original.',
       { exact: false }).count(), 0, 'Foreign proof loss cannot downgrade the local receipt');
-    await peer.getByText('La cookie de sesión ya no está disponible.', { exact: false }).waitFor();
+    await peer.getByText('No pudimos confirmar la revocación de la sesión original.', { exact: false }).waitFor();
     for (const page of [origin, peer]) {
       assert.equal(await activeAccessToken(page), null);
       assert.equal(await page.getByRole('button', { name: 'Ingresar' }).isDisabled(), false);
@@ -743,13 +743,94 @@ async function verifyOldLogoutCannotRevokeReplacement(browser) {
     await page.getByRole('button', { name: 'Reintentar salida segura' }).click();
     await page.waitForFunction(() => sessionStorage.getItem('fitflow_logout_pending') === null);
     assert.equal(posts, 0, 'Mismatched signed family cannot reach revocation POST');
-    await page.getByText('La cookie de sesión ya no está disponible.', { exact: false }).waitFor();
+    await page.getByText('No pudimos confirmar la revocación de la sesión original.', { exact: false }).waitFor();
     assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_logout_confirmed_operation')), null);
     assert.equal((await fetch(API + '/auth/me', {
       headers: { Authorization: 'Bearer ' + newAccess },
     })).status, 200, 'Replacement durable family remains live');
+    // A new credentialed login is NOT promised to succeed while this cookie
+    // exists. Observe the actual 409 and use the explicit full-page recovery.
+    await page.getByLabel('Email').fill(email);
+    await page.getByLabel('Contraseña').fill(password);
+    const conflict = page.waitForResponse(response =>
+      response.url() === API + '/auth/browser/token' && response.status() === 409);
+    await page.getByRole('button', { name: 'Ingresar' }).click();
+    await within(conflict, 'replacement cookie blocks a new login');
+    await page.getByText('El navegador conserva una cookie de sesión que impide un nuevo ingreso.', { exact: false }).waitFor();
+    await page.getByRole('button', { name: 'Comprobar sesión actual' }).click();
+    await page.getByRole('heading', { name: 'Panel de administración' }).waitFor();
+    assert.ok(await activeAccessToken(page));
+    assert.equal(posts, 0, 'Recovery must not revoke the replacement');
+    assert.equal((await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + newAccess },
+    })).status, 200);
   } finally {
     await isolated.close();
+  }
+}
+
+
+async function verifyRefreshCannotAdoptReplacementIdentity(browser) {
+  // Controlled direct API replacement with unchanged epoch: no normal
+  // browser reachability claim. Keep the mounted provider on a public route
+  // to isolate background refresh from an admin identity-query 401.
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  try {
+    await login(page, email);
+    await page.getByRole('heading', { name: 'Panel de administración' }).waitFor();
+    const original = await activeAccessToken(page);
+    assert.ok(original);
+    await page.evaluate(() => {
+      history.pushState({}, '', '/login');
+      dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await page.getByRole('heading', { name: 'Iniciar Sesión' }).waitFor();
+    assert.equal(await activeAccessToken(page), original);
+    const generation = (await runtimeSessionState(page)).generation;
+    const epoch = await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch'));
+    const proof = await context.request.get(API + '/auth/browser/logout-proof', {
+      headers: { Origin: WEB },
+    });
+    assert.equal(proof.status(), 200);
+    const old = await proof.json();
+    assert.equal((await context.request.post(API + '/auth/browser/logout', {
+      headers: { Origin: WEB, 'X-CSRF-Token': old.csrf_token },
+    })).status(), 204);
+    const replacement = await context.request.post(API + '/auth/browser/token', {
+      headers: { Origin: WEB }, form: { username: clientEmail, password },
+    });
+    assert.equal(replacement.status(), 200);
+    const replacementAccess = (await replacement.json()).access_token;
+    const currentProof = await context.request.get(API + '/auth/browser/logout-proof', {
+      headers: { Origin: WEB },
+    });
+    assert.equal(currentProof.status(), 200);
+    assert.notEqual((await currentProof.json()).sid, old.sid);
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch')), epoch);
+    let logoutPosts = 0;
+    await page.route('**/auth/browser/logout', route => {
+      logoutPosts++;
+      return route.continue();
+    });
+    const refreshed = page.waitForResponse(response =>
+      response.url() === API + '/auth/browser/refresh' && response.status() === 200);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await within(refreshed, 'actual replacement-family refresh response');
+    await page.waitForFunction(async initial => {
+      const generationModule = await import('/src/utils/authSessionGeneration.ts');
+      const api = (await import('/src/services/api.ts')).default;
+      return generationModule.getAuthSessionGeneration() > initial &&
+        !api.defaults.headers.common.Authorization;
+    }, generation);
+    assert.equal(await activeAccessToken(page), null);
+    assert.equal(logoutPosts, 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch')), epoch);
+    assert.equal((await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + replacementAccess },
+    })).status, 200, 'Replacement identity remains live but was not silently adopted');
+  } finally {
+    await context.close();
   }
 }
 
@@ -951,7 +1032,7 @@ async function verifySameTabConcurrentLogoutRetriesJoinOriginal(browser) {
     await page.waitForFunction(() => sessionStorage.getItem('fitflow_logout_pending') === null);
     assert.equal(logoutPosts, 1, 'Manual retries must join the original request');
     assert.equal(await page.getByRole('button', { name: 'Ingresar' }).isDisabled(), false);
-    assert.equal(await page.getByText('La cookie de sesión ya no está disponible.', { exact: false }).count(), 0,
+    assert.equal(await page.getByText('No pudimos confirmar la revocación de la sesión original.', { exact: false }).count(), 0,
       'A proven 204 cannot be overwritten by an expired-unconfirmed retry');
   } finally {
     release?.();
@@ -1635,6 +1716,7 @@ async function run() {
     await verifyDistinctPendingLogoutPreservesOriginalReceipt(browser);
     await verifyEarlierRealLogoutReceiptSurvivesLaterConfirmedFamily(browser);
     await verifyOldLogoutCannotRevokeReplacement(browser);
+    await verifyRefreshCannotAdoptReplacementIdentity(browser);
     await verifyNon204LogoutCannotInventAck(browser);
     await verifyLateLoginResponseRejectedAfterCrossTabLogout(browser);
     await verifyQueuedLoginCannotResurrectAfterRealLogout(browser);

@@ -73,7 +73,7 @@ const LoginPage = () => {
       // El objeto AxiosError puede contener credenciales en config.data.
       // No se registra ni se muestra información arbitraria del servidor.
       const errorMessage = error.response?.status === 409
-        ? "Confirmá el logout de la sesión anterior antes de ingresar nuevamente."
+        ? "El navegador conserva una cookie de sesión que impide un nuevo ingreso. Comprobá la sesión actual antes de volver a intentar."
         : error.response?.status === 401
         ? "Email o contraseña incorrectos."
         : error.message === "Network Error"
@@ -108,7 +108,11 @@ const LoginPage = () => {
           </VStack>
         )}
         {logoutConfirmation === 'expired-unconfirmed' && (
-          <Text role="alert">La cookie de sesión ya no está disponible. No pudimos confirmar la revocación en el servidor; podés iniciar sesión nuevamente con tus credenciales.</Text>
+          <Text role="alert">No pudimos confirmar la revocación de la sesión original. La cookie original puede no estar disponible o pertenecer ahora a otra familia. Si el navegador conserva otra cookie, el servidor puede impedir un nuevo ingreso.</Text>
+        )}
+        {(logoutConfirmation === 'expired-unconfirmed' || loginMutation.error?.response?.status === 409) &&
+          logoutConfirmation !== 'pending' && (
+            <Button variant="outline" onClick={() => window.location.assign('/')}>Comprobar sesión actual</Button>
         )}
 
         {/* ⭐ El estado de carga lo gestiona directamente la mutación */}

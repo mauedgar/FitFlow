@@ -307,3 +307,20 @@ test('Logout checks original operation and signed family before any revocation P
   assert.ok(p.includes('storePendingFamily(signalFamily(eventEpoch))'));
   assert.ok(p.includes('storePendingFamily(null)'));
 });
+
+test('Unconfirmed logout recovery does not promise a new login or silently adopt a replacement identity', () => {
+  const page = load('pages/LoginPage.tsx');
+  const provider = load('context/AuthProvider.tsx');
+  assert.ok(page.includes('No pudimos confirmar la revocación de la sesión original.'));
+  assert.ok(!page.includes('La cookie de sesión ya no está disponible.'));
+  assert.ok(page.includes('Comprobar sesión actual'));
+  assert.ok(page.includes("window.location.assign('/')"));
+  const refresh = provider.split('const refresh = async () => {')[1]
+    .split('const onOnline')[0];
+  const fence = refresh.indexOf('refreshed.sid !== original.sid');
+  assert.ok(fence >= 0 && fence < refresh.indexOf('setToken(session.access_token)'));
+  assert.ok(refresh.includes('refreshed.sub !== original.sub'));
+  assert.ok(refresh.includes('refreshed.role !== original.role'));
+  assert.ok(refresh.indexOf('advanceAuthSessionGeneration()') < refresh.indexOf('setToken(session.access_token)'));
+  assert.ok(refresh.includes('queryClient.clear()'));
+});
