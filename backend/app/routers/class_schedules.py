@@ -141,7 +141,11 @@ async def read_class_schedules(  # noqa: PLR0913
     teacher_id: UUID | None = None,
     include_relations: Annotated[bool, Query()] = False,
 ) -> list[ClassScheduleWithRelations]:
-    """Lista horarios con filtros operativos para administración y recepción."""
+    """Lista horarios operativos con las relaciones requeridas por el DTO.
+
+    include_relations se conserva por compatibilidad; gym_class y teacher
+    son campos del contrato operativo incluso cuando el parámetro es false.
+    """
     response.headers["Cache-Control"] = "no-store"
     try:
         schedules = await class_schedule_crud.get_multi_filtered(
@@ -150,7 +154,7 @@ async def read_class_schedules(  # noqa: PLR0913
             limit=limit,
             gym_class_id=gym_class_id,
             teacher_id=teacher_id,
-            include_relations=include_relations,
+            include_relations=True,
         )
     except SQLAlchemyError as err:
         logger.exception("Error de persistencia listando ClassSchedules")

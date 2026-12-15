@@ -137,7 +137,20 @@ async def list_gym_classes(  # noqa: PLR0913
     )
 
     if not include_schedules:
-        return [GymClassWithRelations.model_validate(c) for c in classes]
+        # The operational summary explicitly omits schedules. Validating the
+        # ORM root directly would traverse the already-loaded schedules and
+        # their unloaded teacher relations even when they were not requested.
+        return [
+            GymClassWithRelations(
+                **to_gym_class_public(c).model_dump(),
+                created_at=c.created_at,
+                updated_at=c.updated_at,
+                deleted_at=c.deleted_at,
+                active=c.active,
+                class_schedules=None,
+            )
+            for c in classes
+        ]
 
     ids = [c.id for c in classes]
     classes_with_sched = await gym_class.get_multi(

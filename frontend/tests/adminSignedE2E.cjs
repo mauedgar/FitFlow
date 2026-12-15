@@ -1625,12 +1625,13 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
     '/gym-classes/',
     '/class-schedules/?include_relations=true',
     '/class-schedules/' + schedule.id,
+    '/class-schedules/',
   ];
   for (const route of [membership, ...operational]) {
-    assert.equal((await fetch(API + route)).status, 401);
+    assert.equal((await fetch(API + route)).status, 401, 'guest denial: ' + route);
   }
   for (const route of [otherMembership, ...operational]) {
-    assert.equal((await fetch(API + route, auth(clientToken))).status, 403);
+    assert.equal((await fetch(API + route, auth(clientToken))).status, 403, 'client denial: ' + route);
   }
   for (const token of [adminToken, clientToken]) {
     const own = await fetch(API + membership, auth(token));
@@ -1642,7 +1643,19 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
   }
   for (const route of operational) {
     const response = await fetch(API + route, auth(adminToken));
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, 'ADMIN operational GET: ' + route);
+    assert.equal(response.headers.get('cache-control'), 'no-store', 'ADMIN cache boundary: ' + route);
+    const data = await response.json();
+    if (route === '/gym-classes/') {
+      const item = data.find(row => row.id === publicClass.id);
+      assert.ok(item, 'operational class summary must contain the populated fixture');
+      assert.equal(item.class_schedules, null, 'default summary must not traverse schedules');
+    } else {
+      const item = Array.isArray(data) ? data.find(row => row.id === schedule.id) : data;
+      assert.ok(item, 'operational schedule response must contain the populated fixture');
+      assert.equal(item.gym_class.id, publicClass.id);
+      assert.equal(item.teacher, null);
+    }
   }
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
@@ -1658,7 +1671,9 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
     assert.equal((await fetch(API + membership, auth(access))).status, 403);
     assert.equal((await fetch(API + operational[0], auth(access))).status, 403);
     for (const route of operational.slice(1)) {
-      assert.equal((await fetch(API + route, auth(access))).status, 200);
+      const response = await fetch(API + route, auth(access));
+      assert.equal(response.status, 200, 'FRONT_DESK operational GET: ' + route);
+      assert.equal(response.headers.get('cache-control'), 'no-store', 'FRONT_DESK cache boundary: ' + route);
     }
     // Full root navigation restores the genuinely signed cookie.
     await page.goto(WEB + '/');

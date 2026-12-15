@@ -380,3 +380,23 @@ reverse a booking already sent to the server. The deterministic regression
 executes the actual transpiled component with controlled hooks, testing a
 current response and stale epoch, generation and unmount paths; runtime
 evidence remains subject to validation on the exact successor.
+
+### Operational projection regression repair candidate
+
+The first signed-browser validation of the composed successor stopped at an
+ADMIN operational GET returning HTTP 500. The original assertion did not
+identify the route; no server traceback was available. Source inspection
+identified a concrete mismatch: the class summary with include_schedules=false
+still traversed nested schedules and unloaded teacher relations. The summary
+now explicitly sets class_schedules=null and retains its authorized operational
+metadata. The operational schedule list always loads the relations required by
+its existing DTO, including on the default request; the legacy
+include_relations parameter is retained for compatibility. These changes do not
+modify public projections, permission guards, database state or write behavior.
+
+The next signed test identifies each failing path without dumping response
+bodies or credentials, asserts no-store and nonvacuous populated class and
+schedule projections, and tests the default operational schedule request.
+This is a source repair candidate; the exact original failed endpoint remains
+unconfirmed until competent runtime evidence. No claim of success is made for
+other optional relation-loading variants.
