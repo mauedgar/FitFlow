@@ -420,3 +420,90 @@ test('Public catalogue selects the compact endpoint rather than operational meta
   assert.ok(service.includes("'/gym-classes/public'"));
   assert.ok(!service.includes("'/gym-classes/'"));
 });
+
+test('Booking callback effects stay bound to the original mounted session', async () => {
+  // Run the actual transpiled component with controlled hooks and network.
+  // No real credentials, timers, browser mutation or server rollback.
+  const js = ts.transpileModule(load('components/classes/ClassScheduleSection.tsx'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    reportDiagnostics: true,
+  });
+  assert.equal(js.diagnostics.length, 0);
+  let generation = 7, epoch = 'original', cleanup, mutation, dispatched;
+  let networkCalls = 0, closed = 0;
+  const toasts = [], invalidations = [], navigations = [];
+  const jsx = (type, props) => ({ type, props });
+  const Button = Symbol('Button');
+  const chakra = new Proxy({}, { get: (_target, key) => key === 'Button' ? Button : String(key) });
+  const modules = {
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    react: { useRef: current => ({ current }), useEffect: effect => { cleanup = effect(); } },
+    '@chakra-ui/react': chakra,
+    'react-icons/fa': {},
+    '@tanstack/react-query': {
+      useMutation: options => { mutation = options; return { isPending: false, mutate: request => { dispatched = request; } }; },
+      useQueryClient: () => ({ invalidateQueries: value => { invalidations.push(value); } }),
+    },
+    'react-router-dom': { useNavigate: () => target => { navigations.push(target); } },
+    '../ui/toaster-store': { toaster: { create: value => { toasts.push(value); } } },
+    '../../types': { BookingStatus: { CONFIRMED: 'confirmed' } },
+    '../../services/classService': { createBooking: async () => { networkCalls++; return { id: 'synthetic' }; } },
+    '../../context/useAuth': { useAuth: () => ({
+      isAuthenticated: true, isClient: true, userRole: 'client', sessionGeneration: generation,
+    }) },
+    '../../utils/authSessionGeneration': { AUTH_SYNC_KEY: 'epoch', getAuthSessionGeneration: () => generation },
+    '../../utils/formatters': { getFormattedDate: () => 'synthetic' },
+  };
+  const exported = {};
+  new Function('require', 'exports', 'localStorage', js.outputText)(
+    name => { assert.ok(Object.hasOwn(modules, name), 'unexpected dependency: ' + name); return modules[name]; },
+    exported, { getItem: () => epoch },
+  );
+  const render = () => exported.default({
+    classSchedule: { id: 'schedule', teacher: {}, duration_minutes: 45,
+      next_upcoming_session: { available_spots: 3, starts_at: '2026-12-15T12:00:00Z' } },
+    gymClassName: 'Synthetic', onCloseModal: () => { closed++; },
+  });
+  const findButton = node => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (Array.isArray(node)) return node.map(findButton).find(Boolean);
+    if (node.type === Button) return node;
+    return findButton(node.props?.children);
+  };
+  const button = findButton(render());
+  assert.ok(button);
+  button.props.onClick();
+  const original = dispatched;
+  assert.equal(original.generation, 7);
+  assert.equal(original.epoch, 'original');
+  const result = await mutation.mutationFn(original);
+  assert.equal(networkCalls, 1);
+  // Fresh completion is not suppressed.
+  mutation.onSuccess(result, original);
+  assert.equal(toasts.length, 1);
+  assert.deepEqual(invalidations[0].queryKey, ['myBookings', 7]);
+  assert.equal(invalidations.length, 2);
+  assert.equal(closed, 1);
+  mutation.onError({ response: { status: 401 } }, original);
+  assert.deepEqual(navigations, ['/login']);
+  const baseline = () => [toasts.length, invalidations.length, closed, navigations.length];
+  const settled = baseline();
+  // Same generation but changed cross-tab epoch; then different generation;
+  // then unmount. All old callbacks and pre-dispatch retries must be inert.
+  epoch = 'different';
+  mutation.onSuccess(result, original);
+  mutation.onError({ response: { status: 401 } }, original);
+  assert.throws(() => mutation.mutationFn(original), /superseded/);
+  assert.deepEqual(baseline(), settled);
+  epoch = 'original'; generation = 8;
+  mutation.onSuccess(result, original);
+  mutation.onError({ response: { status: 401 } }, original);
+  assert.throws(() => mutation.mutationFn(original), /superseded/);
+  assert.deepEqual(baseline(), settled);
+  generation = 7; cleanup();
+  mutation.onSuccess(result, original);
+  mutation.onError({ response: { status: 401 } }, original);
+  assert.throws(() => mutation.mutationFn(original), /superseded/);
+  assert.deepEqual(baseline(), settled);
+  assert.equal(networkCalls, 1);
+});

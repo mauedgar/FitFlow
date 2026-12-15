@@ -366,3 +366,17 @@ checks signed front-desk login/root restoration, denial of admin route,
 guest/non-owner/role denials and positive compact/authorized projections.
 The tests are evidence only after execution on the exact candidate; no
 retained database permission, acceptance or production change.
+
+### Residual booking callback fence
+
+The public schedule reservation component captures its rendered session
+generation and shared epoch when the user requests a booking. Before dispatch
+and on both completion paths, the mounted component, generation and shared
+epoch must still match. A stale completion does not navigate, toast, close the
+modal or invalidate queries; a current success invalidates the exact
+myBookings generation and the existing public class query. The client payload
+and server authorization are unchanged. This does not cancel, replay or
+reverse a booking already sent to the server. The deterministic regression
+executes the actual transpiled component with controlled hooks, testing a
+current response and stale epoch, generation and unmount paths; runtime
+evidence remains subject to validation on the exact successor.
