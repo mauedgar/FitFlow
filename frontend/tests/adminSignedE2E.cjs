@@ -835,6 +835,65 @@ async function verifyRefreshCannotAdoptReplacementIdentity(browser) {
 }
 
 
+async function verifyRefresh401RetiresMountedClientBeforeNewLogin(browser) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  try {
+    await login(page, clientEmail);
+    await page.waitForURL('**/home');
+    assert.ok(await activeAccessToken(page));
+    // Keep the provider mounted, without the admin gate interpreting a 401.
+    await page.evaluate(() => {
+      history.pushState({}, '', '/login');
+      dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await page.getByRole('heading', { name: 'Iniciar Sesión' }).waitFor();
+    const initial = (await runtimeSessionState(page)).generation;
+    const epoch = await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch'));
+    const proof = await context.request.get(API + '/auth/browser/logout-proof', {
+      headers: { Origin: WEB },
+    });
+    assert.equal(proof.status(), 200);
+    const { csrf_token } = await proof.json();
+    const revoked = await context.request.post(API + '/auth/browser/logout', {
+      headers: { Origin: WEB, 'X-CSRF-Token': csrf_token },
+    });
+    assert.equal(revoked.status(), 204);
+    let browserLogoutPosts = 0;
+    await page.route('**/auth/browser/logout', route => {
+      browserLogoutPosts++;
+      return route.continue();
+    });
+    const denied = page.waitForResponse(response =>
+      response.url() === API + '/auth/browser/logout-proof' && response.status() === 401);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await within(denied, 'actual missing-cookie proof 401 on mounted refresh');
+    await page.waitForFunction(async previous => {
+      const generation = await import('/src/utils/authSessionGeneration.ts');
+      const api = (await import('/src/services/api.ts')).default;
+      return generation.getAuthSessionGeneration() > previous &&
+        !api.defaults.headers.common.Authorization;
+    }, initial);
+    const retired = (await runtimeSessionState(page)).generation;
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch')), epoch);
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_logout_confirmed_operation')), null);
+    assert.equal(browserLogoutPosts, 0);
+    await loginWithNewSignedSession(page);
+    assert.ok((await runtimeSessionState(page)).generation > retired);
+    const active = await activeAccessToken(page);
+    const identity = await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + active },
+    });
+    assert.equal(identity.status, 200);
+    const profile = await identity.json();
+    assert.equal(profile.email, email);
+    assert.equal(profile.role, 'admin');
+    assert.equal(browserLogoutPosts, 0);
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyNonCooperativeCookieWriterKeepsExclusiveLock(browser) {
   const context = await browser.newContext();
   const first = await context.newPage();
@@ -1717,6 +1776,7 @@ async function run() {
     await verifyEarlierRealLogoutReceiptSurvivesLaterConfirmedFamily(browser);
     await verifyOldLogoutCannotRevokeReplacement(browser);
     await verifyRefreshCannotAdoptReplacementIdentity(browser);
+    await verifyRefresh401RetiresMountedClientBeforeNewLogin(browser);
     await verifyNon204LogoutCannotInventAck(browser);
     await verifyLateLoginResponseRejectedAfterCrossTabLogout(browser);
     await verifyQueuedLoginCannotResurrectAfterRealLogout(browser);

@@ -62,8 +62,10 @@ const LoginPage = () => {
       const payload = jwtDecode<TokenPayload>(data.access_token)
       if (payload.role === UserRole.ADMIN) {
         navigate('/admin');
+      } else if (payload.role === UserRole.FRONT_DESK) {
+        navigate('/front-desk');
       } else {
-        navigate('/home'); // O '/home' según tu estructura
+        navigate('/home');
       }
     },
 

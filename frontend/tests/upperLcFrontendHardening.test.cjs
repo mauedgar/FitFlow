@@ -324,3 +324,79 @@ test('Unconfirmed logout recovery does not promise a new login or silently adopt
   assert.ok(refresh.indexOf('advanceAuthSessionGeneration()') < refresh.indexOf('setToken(session.access_token)'));
   assert.ok(refresh.includes('queryClient.clear()'));
 });
+
+test('Existing role landing is consistent for credentialed login and restored root', () => {
+  // Execute the actual transpiled components with synthetic hook boundaries.
+  // This is a deterministic frontend routing test, not backend-signed auth.
+  const roles = { ADMIN: 'admin', FRONT_DESK: 'front_desk', CLIENT: 'client', TRAINER: 'trainer' };
+  const jsx = (type, props) => ({ type, props });
+  const Navigate = Symbol('Navigate');
+  const LandingPage = Symbol('LandingPage');
+  const chakra = new Proxy({}, {
+    get: (_target, key) => key === 'Field' ? { Root: 'FieldRoot', Label: 'FieldLabel' } : String(key),
+  });
+  const compile = (path, modules) => {
+    const js = ts.transpileModule(load(path), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    }).outputText;
+    const exported = {};
+    const storage = { getItem: () => null };
+    new Function('require', 'exports', 'localStorage', 'sessionStorage', js)(
+      (name) => {
+        assert.ok(Object.hasOwn(modules, name), 'unexpected dependency: ' + name);
+        return modules[name];
+      }, exported, storage, storage,
+    );
+    return exported.default;
+  };
+  for (const [role, expected] of [
+    [roles.ADMIN, '/admin'], [roles.FRONT_DESK, '/front-desk'],
+    [roles.CLIENT, '/home'], [roles.TRAINER, '/home'],
+  ]) {
+    const root = compile('components/auth/RootAuthGuard.tsx', {
+      'react/jsx-runtime': { jsx, jsxs: jsx }, react: {}, 'react-router-dom': { Navigate },
+      '@chakra-ui/react': chakra, '../../context/useAuth': {
+        useAuth: () => ({ isAuthenticated: true, userRole: role, isLoadingAuth: false }),
+      },
+      '../../pages/LandingPage': LandingPage, '../../types': { UserRole: roles },
+    });
+    assert.equal(root().type, Navigate);
+    assert.equal(root().props.to, expected);
+    assert.equal(root().props.replace, true);
+
+    let mutation, destination;
+    const page = compile('pages/LoginPage.tsx', {
+      'react/jsx-runtime': { jsx, jsxs: jsx }, react: { useState: initial => [initial, () => {}] },
+      '@chakra-ui/react': chakra,
+      'react-router-dom': { Link: 'RouterLink', useNavigate: () => path => { destination = path; } },
+      '@tanstack/react-query': { useMutation: options => { mutation = options; return {}; } },
+      '../components/ui/toaster-store': { toaster: { create: () => {} } },
+      '../context/useAuth': { useAuth: () => ({ login: () => true, logoutConfirmation: 'idle' }) },
+      '../services/classService': {},
+      '../utils/authSessionGeneration': { AUTH_SYNC_KEY: 'epoch', getAuthSessionGeneration: () => 7 },
+      '../types': { UserRole: roles }, 'jwt-decode': { jwtDecode: () => ({ role }) },
+      axios: {},
+    });
+    page();
+    mutation.onSuccess({
+      session: { access_token: 'synthetic-test-token', csrf_token: 'synthetic-test-proof' },
+      startedGeneration: 7, startedEpoch: null,
+    });
+    assert.equal(destination, expected);
+  }
+});
+
+test('Refresh 401 and accepted login retire prior local cache without inventing an ACK', () => {
+  const provider = load('context/AuthProvider.tsx');
+  const refresh = provider.split('const refresh = async () => {')[1].split('const onOnline')[0];
+  const failure = refresh.split('error.response?.status === 401')[1].split('if (retries < 3)')[0];
+  assert.ok(failure.includes('advanceAuthSessionGeneration()'));
+  assert.ok(failure.indexOf('advanceAuthSessionGeneration()') < failure.indexOf('setToken(null)'));
+  assert.ok(failure.includes('queryClient.clear()'));
+  assert.doesNotMatch(failure, /notifyOtherTabs|recordConfirmedLogout|retryBrowserLogout/);
+  const login = provider.split('const login = (accessToken: string, csrf: string): boolean')[1]
+    .split('const retryLogout = useCallback')[0];
+  assert.ok(login.indexOf('advanceAuthSessionGeneration()') < login.indexOf('queryClient.clear()'));
+  assert.ok(login.indexOf('queryClient.clear()') < login.indexOf('setToken(accessToken)'));
+  assert.ok(provider.includes('queryKey: ["myBookings", getAuthSessionGeneration()]'));
+});

@@ -293,6 +293,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     // A successful new identity supersedes earlier async reads and retries.
     locallyConfirmedOperation.current = null;
     advanceAuthSessionGeneration();
+    // A new accepted identity must not inherit a previous identity's cache.
+    queryClient.clear();
     localStorage.removeItem(LEGACY_ACCESS);
     csrfRef.current = csrf;
     setCsrfToken(csrf);
@@ -301,8 +303,6 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     setToken(accessToken);
     decodeToken(accessToken);
     setIsLoadingAuth(false);
-    queryClient.invalidateQueries({ queryKey: ["myBookings"] });
-    queryClient.invalidateQueries({ queryKey: ["currentUserProfile"] });
     notifyOtherTabs("login");
     return true;
   };
@@ -505,10 +505,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             localStorage.getItem(SYNC_KEY) !== sharedEpoch ||
             sessionStorage.getItem(PENDING_LOGOUT) === '1') return;
         if (axios.isAxiosError(error) && error.response?.status === 401) {
+          // Retire the local identity before old asynchronous consumers can
+          // act on its generation. A 401 is not an exact logout receipt.
+          advanceAuthSessionGeneration();
           csrfRef.current = null;
           setCsrfToken(null);
           setToken(null);
           decodeToken(null);
+          queryClient.clear();
           return;
         }
         if (retries < 3) {
@@ -537,7 +541,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const isTrainer = userRole === "trainer";
   const isAdmin = userRole === "admin";
   const { data: userBookings, isLoading: isLoadingBookings } = useQuery<Booking[]>({
-    queryKey: ["myBookings"],
+    queryKey: ["myBookings", getAuthSessionGeneration()],
     queryFn: () => classService.getMyBookings(),
     enabled: isAuthenticated && isClient,
   });

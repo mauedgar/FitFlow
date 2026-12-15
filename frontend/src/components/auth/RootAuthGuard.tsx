@@ -26,9 +26,10 @@ const RootAuthGuard: React.FC = () => {
     if (userRole === UserRole.ADMIN) {
       return <Navigate to="/admin" replace />;
     }
-    // Si es 'client' o 'trainer' (o cualquier otro rol futuro que tenga un home específico)
-    // El rol 'trainer' también podría ir a '/home' o a un '/trainer-dashboard'
-    return <Navigate to="/home" replace />; // 'home' suele ser la página principal para usuarios logueados
+    if (userRole === UserRole.FRONT_DESK) {
+      return <Navigate to="/front-desk" replace />;
+    }
+    return <Navigate to="/home" replace />;
   }
 
   // 3. Si no está autenticado (isAuthenticated es false), renderizamos la LandingPage.

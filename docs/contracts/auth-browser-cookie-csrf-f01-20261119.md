@@ -314,3 +314,24 @@ synthetic account with unchanged epoch exercises the actual refresh response
 and proves local rejection and live replacement family if the test passes.
 This is not a claim that ordinary browser traffic reaches that interleaving.
 These are source candidate changes, not new CI or independent acceptance.
+
+### Residual role landing and local identity retirement (IR036)
+
+An accepted FRONT_DESK login and explicit root recovery of a FRONT_DESK cookie
+land at the existing `/front-desk` route. ADMIN retains `/admin` and
+CLIENT/TRAINER retain `/home`; existing route guards and backend authorization
+are unchanged. A deterministic component test exercises all four destinations
+with synthetic hook boundaries; it does not establish a backend-signed FRONT_DESK
+fixture or replace actual browser authorization evidence.
+
+A mounted refresh that receives HTTP 401 after the current generation/epoch
+checks retires the local generation, clears the in-memory bearer/CSRF/header and
+query cache, and does not broadcast a logout or record an ACK. A newly accepted
+login retires the previous cache before adopting the bearer; the provider's
+myBookings query key includes the local generation. Same-family refresh success
+does not change the generation. This is local cache/identity fencing, not
+cancellation or rollback of a server mutation already dispatched. The disposable
+signed-browser regression observes actual proof 401, generation retirement, no
+logout POST/false receipt and a subsequent different-account login on the same
+mounted provider. It does not independently certify late FrontDesk mutation
+callbacks, all private consumers or public projection policy.
