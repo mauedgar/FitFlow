@@ -139,8 +139,9 @@ const classService = {
   // --- GymClass Endpoints ---
   async getAllClasses(): Promise<GymClass[]> {
     try {
-      const response = await apiClient.get<GymClass[]>('/gym-classes/');
-      return response.data;
+      const response = await apiClient.get<Omit<GymClass, 'class_schedules'>[]>('/gym-classes/public');
+      // The compact public catalogue does not include operational relations.
+      return response.data.map(item => ({ ...item, class_schedules: [] }));
     } catch (error) {
       console.error('Error al obtener la lista de clases:', error);
       throw error;

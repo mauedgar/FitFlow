@@ -1599,6 +1599,80 @@ async function qualifySyntheticFailureDiagnostic(browser) {
   }
 }
 
+async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, clientToken) {
+  const auth = token => ({ headers: { Authorization: 'Bearer ' + token } });
+  const guest = await fetch(API + '/gym-classes/public');
+  assert.equal(guest.status, 200);
+  const classes = await guest.json();
+  const publicClass = classes.find(item => item.name === 'Clase Sintética E2E');
+  assert.ok(publicClass);
+  assert.ok(!classes.some(item => item.name === 'Clase Inactiva Sintética E2E'));
+  assert.ok(!Object.hasOwn(publicClass, 'deleted_at'));
+  assert.ok(!Object.hasOwn(publicClass, 'created_at'));
+  const schedules = await fetch(API + '/gym-classes/' + publicClass.id + '/schedules/public');
+  assert.equal(schedules.status, 200);
+  const publicSchedules = await schedules.json();
+  assert.equal(publicSchedules.length, 1);
+  const schedule = publicSchedules[0];
+  assert.ok(!Object.hasOwn(schedule, 'created_by_id'));
+  const profile = await fetch(API + '/clients/me', auth(clientToken));
+  assert.equal(profile.status, 200);
+  const clientId = (await profile.json()).id;
+  assert.ok(clientId);
+  const membership = '/memberships/client/' + clientId + '/public';
+  const otherMembership = '/memberships/client/' + publicClass.id + '/public';
+  const operational = [
+    '/gym-classes/',
+    '/class-schedules/?include_relations=true',
+    '/class-schedules/' + schedule.id,
+  ];
+  for (const route of [membership, ...operational]) {
+    assert.equal((await fetch(API + route)).status, 401);
+  }
+  for (const route of [otherMembership, ...operational]) {
+    assert.equal((await fetch(API + route, auth(clientToken))).status, 403);
+  }
+  for (const token of [adminToken, clientToken]) {
+    const own = await fetch(API + membership, auth(token));
+    assert.equal(own.status, 200);
+    assert.equal(own.headers.get('cache-control'), 'no-store');
+    const rows = await own.json();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].plan, 'gym_only');
+  }
+  for (const route of operational) {
+    const response = await fetch(API + route, auth(adminToken));
+    assert.equal(response.status, 200);
+  }
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  try {
+    await login(page, 'front-desk-fitflow@example.com');
+    await page.waitForURL('**/front-desk');
+    await page.getByRole('heading', { name: 'Front Desk' }).waitFor();
+    const access = await activeAccessToken(page);
+    assert.ok(access);
+    const identity = await fetch(API + '/auth/me', auth(access));
+    assert.equal(identity.status, 200);
+    assert.equal((await identity.json()).role, 'front_desk');
+    assert.equal((await fetch(API + membership, auth(access))).status, 403);
+    assert.equal((await fetch(API + operational[0], auth(access))).status, 403);
+    for (const route of operational.slice(1)) {
+      assert.equal((await fetch(API + route, auth(access))).status, 200);
+    }
+    // Full root navigation restores the genuinely signed cookie.
+    await page.goto(WEB + '/');
+    await page.waitForURL('**/front-desk');
+    await page.getByRole('heading', { name: 'Front Desk' }).waitFor();
+    assert.ok(await activeAccessToken(page));
+    await page.goto(WEB + '/admin');
+    await page.waitForURL('**/front-desk');
+    assert.equal(await page.getByRole('heading', { name: 'Panel de administración' }).count(), 0);
+  } finally {
+    await context.close();
+  }
+}
+
 async function run() {
   if (process.env.GITHUB_ACTIONS !== 'true' || process.env.FITFLOW_E2E_SYNTHETIC_ONLY !== '1' ||
       !email?.endsWith('@example.com') || !clientEmail?.endsWith('@example.com')) {
@@ -1650,6 +1724,7 @@ async function run() {
   console.log('ADMIN_SIGNED_HTTP_PREFLIGHT_PASS');
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
+    await verifySignedFrontDeskAndProjectionPolicy(browser, signed, clientTokens.access_token);
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage();
     await login(page, email);

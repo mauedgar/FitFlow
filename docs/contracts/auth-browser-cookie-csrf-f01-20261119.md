@@ -335,3 +335,34 @@ signed-browser regression observes actual proof 401, generation retirement, no
 logout POST/false receipt and a subsequent different-account login on the same
 mounted provider. It does not independently certify late FrontDesk mutation
 callbacks, all private consumers or public projection policy.
+
+### Approved residual projection boundary (Control004, 2026-12-15)
+
+The legacy path `/memberships/client/{client_id}/public` keeps its URL and DTO,
+but now requires an authenticated administrator or the client whose persisted
+profile belongs to the authenticated user. UUID possession alone grants no
+access. Staff continue using the existing authorized Front Desk operations;
+this route does not grant them arbitrary membership history. Successful
+membership history responses are no-store.
+
+Full operational class listing requires ADMIN. Operational schedule listing
+and detail require ADMIN or FRONT_DESK; existing write guards are unchanged.
+The anonymous class catalogue uses `/gym-classes/public` with active compact
+class data; inactive class detail is not public. Existing public schedule
+projections and next-session aggregates retain their prior boundary. The UI
+catalogue consumes the compact list and loads details separately. No broad
+router or domain redesign, no new endpoints or data migrations.
+
+Front Desk private query keys include the principal and local session
+generation. The component remounts when the generation changes; it fences
+network dispatch and late success/error callbacks by mounted state,
+generation and shared epoch. This does not undo a previously dispatched
+server mutation or claim that it committed or failed. The existing lookup
+intent guard remains independent of the auth fence.
+
+The existing CI-only disposable browser fixture is extended with FRONT_DESK,
+one active schedule, membership and inactive class; the new browser witness
+checks signed front-desk login/root restoration, denial of admin route,
+guest/non-owner/role denials and positive compact/authorized projections.
+The tests are evidence only after execution on the exact candidate; no
+retained database permission, acceptance or production change.

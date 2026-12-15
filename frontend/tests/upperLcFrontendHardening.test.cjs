@@ -400,3 +400,23 @@ test('Refresh 401 and accepted login retire prior local cache without inventing 
   assert.ok(login.indexOf('queryClient.clear()') < login.indexOf('setToken(accessToken)'));
   assert.ok(provider.includes('queryKey: ["myBookings", getAuthSessionGeneration()]'));
 });
+
+test('Front Desk private work is fenced to its mounted identity and generation', () => {
+  const source = load('pages/FrontDeskPage.tsx');
+  assert.ok(source.includes('key={sessionGeneration}'));
+  assert.ok(source.includes('generation === getAuthSessionGeneration()'));
+  assert.ok(source.includes('localStorage.getItem(AUTH_SYNC_KEY) === epoch.current'));
+  assert.ok(source.includes('active.current = false'));
+  assert.ok(source.includes("['frontDesk', 'today', principal, generation]"));
+  assert.ok(source.includes("['frontDesk', 'bookings', principal, generation, sessionId]"));
+  assert.equal((source.match(/requireCurrentSession\(\);/g) || []).length, 5);
+  assert.equal((source.match(/if \(!isCurrentSession\(\)\) return;/g) || []).length, 6);
+  assert.ok(source.includes('queryKey: bookingsKey(request.sessionId)'));
+});
+
+test('Public catalogue selects the compact endpoint rather than operational metadata', () => {
+  const service = load('services/classService.ts').split('async getAllClasses()')[1]
+    .split('async getClassById')[0];
+  assert.ok(service.includes("'/gym-classes/public'"));
+  assert.ok(!service.includes("'/gym-classes/'"));
+});

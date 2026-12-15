@@ -13,7 +13,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import get_current_user
@@ -85,8 +85,8 @@ async def list_public_gym_classes_first(
     *,
     db: Annotated[AsyncSession, Depends(get_async_session)],
 ) -> list[GymClassPublic]:
-    """Register the static public path before `/{class_id}`."""
-    classes = await gym_class.get_multi(db=db)
+    """Register the compact active catalog before `/{class_id}`."""
+    classes = await gym_class.get_multi_filtered(db=db, active=True)
     return [to_gym_class_public(item) for item in classes]
 
 
@@ -96,6 +96,8 @@ async def list_public_gym_classes_first(
 @router.get("/", response_model=list[GymClassWithRelations])
 async def list_gym_classes(  # noqa: PLR0913
     *,
+    _: Annotated[User, Depends(_require_catalog_admin)],
+    response: Response,
     skip: Annotated[int, Query(ge=0)]=0,
     limit: Annotated[int, Query(ge=1, le=200)]=50,
     difficulty: Annotated[str | None, Query()] = None,
@@ -120,6 +122,7 @@ async def list_gym_classes(  # noqa: PLR0913
 
     Si `include_schedules=True`, se incluyen los horarios asociados.
     """
+    response.headers["Cache-Control"] = "no-store"
     classes = await gym_class.get_multi_filtered(
         db=db,
         skip=skip,
@@ -259,8 +262,8 @@ async def read_public_gym_class(
 ) -> GymClassPublic:
     """Devuelve una clase. Con sus datos sin schedules."""
     gym_classs = await gym_class.get(db=db, obj_id=class_id,include_schedules=False)
-    if not gym_classs:
-            raise HTTPException(404, "Clase no encontrada")
+    if not gym_classs or not gym_classs.active:
+        raise HTTPException(404, "Clase no encontrada")
     return to_gym_class_public(gym_classs)
 
 # Próxima sesión de una clase

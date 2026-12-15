@@ -14,12 +14,12 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.deps import oauth2_scheme, require_admin, require_current_user
-from app.core.enums import MembershipStatus
+from app.core.enums import MembershipStatus, UserRole
 from app.crud.crud_client import client
 from app.crud.crud_membership import membership
 from app.db.models import Booking, Client, Membership
@@ -256,8 +256,17 @@ async def read_memberships_by_client_public(
     *,
     client_id: UUID,
     db: Annotated[AsyncSession, Depends(get_async_session)],
+    current_user: Annotated[UserPublic, Depends(_require_membership_current_user)],
+    response: Response,
 ) -> list[MembershipPublic]:
-    """Lista membresías públicas de un cliente."""
+    """Historial comercial: administrador o titular del perfil persistido."""
+    if current_user.role != UserRole.admin:
+        if current_user.role != UserRole.client:
+            raise HTTPException(403, "Acceso denegado.", headers={"Cache-Control": "no-store"})
+        profile = await client.get_by_user_id(db=db, user_id=current_user.id)
+        if profile is None or profile.id != client_id:
+            raise HTTPException(403, "Acceso denegado.", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
     memberships = await membership.get_multi_filtered(
         db=db,
         client_id=client_id,

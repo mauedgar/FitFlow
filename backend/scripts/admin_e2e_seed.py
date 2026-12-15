@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 from sqlalchemy import func, select
@@ -12,9 +12,11 @@ from sqlalchemy.engine import make_url
 
 from app.core import security
 from app.core.config import settings
-from app.core.enums import ActivityType, DifficultyLevel, UserRole
+from app.core.enums import ActivityType, AllowedPlan, DifficultyLevel, MembershipPlan, UserRole
+from app.db.models.class_schedule import ClassSchedule
 from app.db.models.client import Client
 from app.db.models.gym_class import GymClass
+from app.db.models.membership import Membership
 from app.db.models.teacher import Teacher
 from app.db.models.user import User
 from app.db.session import AsyncSessionLocal, engine
@@ -53,16 +55,34 @@ async def main() -> None:
         trainer = User(id=uuid.uuid4(), email="teacher-fitflow@example.com",
                        hashed_password=security.get_password_hash(password),
                        role=UserRole.teacher, active=True)
-        db.add_all((admin, client, trainer))
+        front_desk = User(id=uuid.uuid4(), email="front-desk-fitflow@example.com",
+                          hashed_password=security.get_password_hash(password),
+                          role=UserRole.front_desk, active=True)
+        db.add_all((admin, client, trainer, front_desk))
         await db.flush()
+        client_profile = Client(first_name="Cliente", last_name="Sintético", user_id=client.id)
+        active_class = GymClass(name="Clase Sintética E2E", description="Solo prueba de lectura",
+                                activity_type=ActivityType.open_gym,
+                                duration_minutes=45, difficulty=DifficultyLevel.beginner,
+                                default_capacity=10)
         db.add_all((
-            Client(first_name="Cliente", last_name="Sintético", user_id=client.id),
+            client_profile,
+            active_class,
             Teacher(first_name="Profesora", last_name="Sintética", user_id=trainer.id,
                     cuil="20999999999", bio="Fixture descartable"),
-            GymClass(name="Clase Sintética E2E", description="Solo prueba de lectura",
+            GymClass(name="Clase Inactiva Sintética E2E", description="No publicar",
                      activity_type=ActivityType.open_gym,
                      duration_minutes=45, difficulty=DifficultyLevel.beginner,
-                     default_capacity=10),
+                     default_capacity=10, active=False),
+        ))
+        await db.flush()
+        now = datetime.now(UTC)
+        db.add_all((
+            Membership(client_id=client_profile.id, plan=MembershipPlan.gym_only,
+                       start_date=now, end_date=now + timedelta(days=30)),
+            ClassSchedule(gym_class_id=active_class.id, rrule="RRULE:FREQ=WEEKLY;BYDAY=MO",
+                          start_time=time(18), start_date=now.date(),
+                          duration_minutes=45, capacity=10, allowed_plan=AllowedPlan.gym_only),
         ))
         await db.commit()
 
