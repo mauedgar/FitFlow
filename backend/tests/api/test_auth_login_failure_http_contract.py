@@ -102,6 +102,7 @@ async def test_failed_login_never_registers_any_session(
     assert email not in caplog.text and password not in caplog.text
     assert any(record.name == "fitflow.auth" for record in caplog.records)
     assert response.status_code == status.HTTP_401_UNAUTHORIZED, response.text
+    assert response.headers.get("Cache-Control") == "no-store"
     assert response.json() == {"detail": "Correo o contraseña incorrectos"}
     assert response.headers.get("www-authenticate") == "Bearer"
     assert writes == []
@@ -133,6 +134,7 @@ async def test_login_lookup_external_error_returns_503(
             api_client, username=username, password=password, endpoint=endpoint,
         )
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.headers.get("Cache-Control") == "no-store"
     assert response.json() == {"detail": "Persistencia de sesiones no disponible."}
     assert username not in caplog.text and password not in caplog.text
     assert username not in response.text and password not in response.text
@@ -150,6 +152,7 @@ async def test_login_lookup_sqlalchemy_error_maps_to_503(
     monkeypatch.setattr(auth_router, "user_get_by_email", unavailable)
     response = await _post_login(api_client)
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.headers.get("Cache-Control") == "no-store"
     assert response.json() == {"detail": "Persistencia de sesiones no disponible."}
     assert "synthetic DB details" not in response.text
 
@@ -171,6 +174,7 @@ async def test_login_lookup_generic_failure_maps_to_500(
             api_client, username=username, password=password, endpoint=endpoint,
         )
     assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert response.headers.get("Cache-Control") == "no-store"
     assert response.json() == {"detail": "Error interno"}
     assert username not in caplog.text and password not in caplog.text
     assert any(record.name == "fitflow.auth" for record in caplog.records)
@@ -203,6 +207,7 @@ async def test_login_fails_closed_when_pg_registration_not_confirmed(
     assert marker not in caplog.text and marker not in response.text
     assert any(record.name == "fitflow.auth" for record in caplog.records)
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE, response.text
+    assert response.headers.get("Cache-Control") == "no-store"
     assert response.json() == {"detail": "Persistencia de sesiones no disponible."}
     assert "access_token" not in response.text
     assert "refresh_token" not in response.text

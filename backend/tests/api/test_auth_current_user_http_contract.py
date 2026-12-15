@@ -11,9 +11,11 @@ import httpx
 import pytest
 from jose import jwt
 from fastapi import status
-from sqlalchemy import delete
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.engine import make_url
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    require_local_test_database, require_postgres15_test_service,
+)
 
 from app.core import security, deps as auth_deps
 from app.core.config import settings
@@ -32,18 +34,7 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def require_isolated_test_database() -> None:
-    """Fail closed unless this Auth contract uses fitflow_test."""
-    target = make_url(settings.DATABASE_URL)
-    if (
-        target.database != "fitflow_test"
-        or (target.host or "").lower() not in {"127.0.0.1", "localhost", "::1"}
-        or settings.ENV != "test"
-        or not settings.TESTING
-    ):
-        raise RuntimeError(
-            "Auth current-user HTTP contract requires local fitflow_test "
-            "with ENV=test and TESTING=true before writing fixtures."
-        )
+    require_local_test_database()
 
 
 @pytest.fixture(autouse=True)
@@ -55,30 +46,25 @@ async def dispose_engine_pool_after_test() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def persisted_auth_user() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
-    """Create one real active User and hard-remove it after the test."""
+    """Join cleanup for a successfully flushed synthetic root after COMMIT uncertainty."""
+    await require_postgres15_test_service()
     user_id = uuid.uuid4()
     marker = uuid.uuid4().hex
     email = f"auth-current-user-{marker}@example.com"
     password = "FitFlowAuthContract!42"
-
-    async with AsyncSessionLocal() as db:
-        db.add(
-            User(
-                id=user_id,
-                email=email,
-                hashed_password=security.get_password_hash(password),
-                role=UserRole.client,
-                active=True,
-            )
-        )
-        await db.commit()
-
+    created = False
     try:
+        async with AsyncSessionLocal() as db:
+            db.add(User(id=user_id, email=email,
+                        hashed_password=security.get_password_hash(password),
+                        role=UserRole.client, active=True))
+            await db.flush()
+            created = True
+            await db.commit()
         yield user_id, email, password
     finally:
-        async with AsyncSessionLocal() as db:
-            await db.execute(delete(User).where(User.id == user_id))
-            await db.commit()
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(user_id,)))
 
 
 async def test_login_access_token_subject_resolves_same_user_through_me(

@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.enums import UserRole
 from auth_session_test_helpers import (
     committed_access, require_local_test_database,
-    cleanup_synthetic_fixture, finish_synthetic_cleanup,
+    cleanup_synthetic_fixture, finish_synthetic_cleanup, require_postgres15_test_service,
 )
 from app.db.models import Client, User
 from app.db.session import AsyncSessionLocal, engine
@@ -37,8 +37,10 @@ def require_isolated_test_database() -> None:
 
 @pytest.fixture
 async def client_access_token() -> AsyncIterator[str]:
+    await require_postgres15_test_service()
     token = uuid.uuid4().hex
     user_id = uuid.uuid4()
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             user = User(
@@ -56,12 +58,14 @@ async def client_access_token() -> AsyncIterator[str]:
             db.add(client)
             await db.flush()
             user_id = user.id
+            created = True
             await db.commit()
         yield await committed_access(user_id, UserRole.client.value)
     finally:
-        await finish_synthetic_cleanup(
-            cleanup_synthetic_fixture(user_ids=(user_id,))
-        )
+        if created:
+            await finish_synthetic_cleanup(
+                cleanup_synthetic_fixture(user_ids=(user_id,))
+            )
 
 
 async def test_read_my_bookings_accepts_canonical_user_id_subject(

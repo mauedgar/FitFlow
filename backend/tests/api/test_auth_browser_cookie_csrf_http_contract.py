@@ -106,6 +106,7 @@ async def test_cookie_login_rehydrate_refresh_logout_and_replay_denial(
         f"{settings.API_V1_STR}/auth/browser/logout", headers=origin(),
     )
     assert denied_csrf.status_code == 403
+    assert denied_csrf.headers.get("Cache-Control") == "no-store"
     confirmed = await api_client.post(
         f"{settings.API_V1_STR}/auth/browser/logout",
         headers={**origin(), "X-CSRF-Token": body["csrf_token"]},
@@ -122,6 +123,7 @@ async def test_cookie_login_rehydrate_refresh_logout_and_replay_denial(
         headers={**origin(), "X-CSRF-Token": body["csrf_token"]},
     )
     assert refresh_after.status_code == 401
+    assert refresh_after.headers.get("Cache-Control") == "no-store"
 
 
 async def test_cookie_csrf_origin_forgery_and_header_mismatch_rejected(
@@ -134,6 +136,7 @@ async def test_cookie_csrf_origin_forgery_and_header_mismatch_rejected(
         headers={"Origin": "https://evil.example.org"},
     )
     assert bad_origin.status_code == 403
+    assert bad_origin.headers.get("Cache-Control") == "no-store"
     logged = await login(api_client, email, password)
     assert logged.status_code == 200, logged.text
     csrf = logged.json()["csrf_token"]
@@ -147,11 +150,36 @@ async def test_cookie_csrf_origin_forgery_and_header_mismatch_rejected(
             f"{settings.API_V1_STR}/auth/browser/logout", headers=h,
         )
         assert response.status_code == 403, response.text
+        assert response.headers.get("Cache-Control") == "no-store"
     still_live = await api_client.get(
         f"{settings.API_V1_STR}/auth/browser/session",
         headers=origin(),
     )
     assert still_live.status_code == 200, still_live.text
+
+
+async def test_non_ascii_csrf_is_controlled_denial_without_revocation(
+    api_client: httpx.AsyncClient, account: tuple[uuid.UUID, str, str],
+) -> None:
+    _uid, email, password = account
+    logged = await login(api_client, email, password)
+    assert logged.status_code == 200, logged.text
+    for suffix in ("refresh", "logout"):
+        # Raw header bytes reach the ASGI Latin-1 header decoding boundary.
+        denied = await api_client.post(
+            f"{settings.API_V1_STR}/auth/browser/{suffix}",
+            headers=[(b"origin", origin()["Origin"].encode("ascii")),
+                     (b"x-csrf-token", b"\xff" * 64)],
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.headers.get("Cache-Control") == "no-store"
+        assert denied.json() == {"detail": "CSRF inválido o ausente."}
+        assert "set-cookie" not in denied.headers
+    live = await api_client.get(
+        f"{settings.API_V1_STR}/auth/me",
+        headers={"Authorization": f"Bearer {logged.json()['access_token']}"},
+    )
+    assert live.status_code == 200, live.text
 
 
 async def test_unconfirmed_browser_logout_keeps_cookie_and_never_reports_204(
@@ -170,6 +198,7 @@ async def test_unconfirmed_browser_logout_keeps_cookie_and_never_reports_204(
         headers={**origin(), "X-CSRF-Token": csrf},
     )
     assert response.status_code == 503
+    assert response.headers.get("Cache-Control") == "no-store"
     assert "set-cookie" not in response.headers
     assert browser_session.COOKIE_NAME in api_client.cookies
 
@@ -201,6 +230,7 @@ async def test_second_browser_login_must_not_replace_active_cookie_family(
 
     replacement = await login(api_client, email, password)
     assert replacement.status_code == 409, replacement.text
+    assert replacement.headers.get("Cache-Control") == "no-store"
     assert "revocación" in replacement.json()["detail"]
     still_active = await api_client.get(
         f"{settings.API_V1_STR}/auth/browser/session",
@@ -241,9 +271,11 @@ async def test_cookie_postcommit_recovery_proof_preserves_idempotent_logout(
         headers={**origin(), "X-CSRF-Token": csrf},
     )
     assert response.status_code == 503, response.text
+    assert response.headers.get("Cache-Control") == "no-store"
     assert "set-cookie" not in response.headers
     denied = await login(api_client, email, password)
     assert denied.status_code == 409, denied.text
+    assert denied.headers.get("Cache-Control") == "no-store"
     assert "set-cookie" not in denied.headers
 
     proof = await api_client.get(
@@ -251,7 +283,9 @@ async def test_cookie_postcommit_recovery_proof_preserves_idempotent_logout(
         headers=origin(),
     )
     assert proof.status_code == 200, proof.text
-    assert proof.json() == {"csrf_token": csrf}
+    claims = security.decode_token(login_response.json()["access_token"])
+    assert claims is not None
+    assert proof.json() == {"csrf_token": csrf, "sid": claims["sid"]}
     assert proof.headers.get("Cache-Control") == "no-store"
     assert "access_token" not in proof.text
 
@@ -276,6 +310,7 @@ async def test_cookie_existing_active_family_cannot_be_replaced(
     csrf = first.json()["csrf_token"]
     conflict = await login(api_client, email, password)
     assert conflict.status_code == 409, conflict.text
+    assert conflict.headers.get("Cache-Control") == "no-store"
     assert "set-cookie" not in conflict.headers
     assert (await api_client.get(
         f"{settings.API_V1_STR}/auth/browser/session", headers=origin(),
@@ -309,6 +344,7 @@ async def test_browser_credential_reads_fail_closed_without_trusted_origin(
         for headers in denied_headers:
             denied = await api_client.get(path, headers=headers)
             assert denied.status_code == 403, (suffix, headers, denied.text)
+            assert denied.headers.get("Cache-Control") == "no-store"
             assert "access_token" not in denied.text
             assert "csrf_token" not in denied.text
         trusted = await api_client.get(path, headers=origin())
@@ -345,6 +381,7 @@ async def test_expired_signed_cookie_does_not_overwrite_unresolved_logout_family
     )
     denied = await login(api_client, email, password)
     assert denied.status_code == 409, denied.text
+    assert denied.headers.get("Cache-Control") == "no-store"
     assert "access_token" not in denied.text
     assert "set-cookie" not in denied.headers
     async with AsyncSessionLocal() as db:

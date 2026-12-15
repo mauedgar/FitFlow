@@ -62,6 +62,7 @@ async def dispose_async_pool_between_tests() -> AsyncIterator[None]:
 
 @pytest.fixture
 async def actors() -> AsyncIterator[SecurityActors]:
+    await require_postgres15_test_service()
     marker = uuid.uuid4().hex
     class_name = f"P0 Audit {marker}"
     users = [
@@ -88,10 +89,14 @@ async def actors() -> AsyncIterator[SecurityActors]:
         duration_minutes=60,
         default_capacity=8,
     )
-    owned_user_ids = tuple(user.id for user in [*users, inactive])
+    owned_user_ids: tuple[uuid.UUID, ...] = ()
+    owned_class_ids: tuple[uuid.UUID, ...] = ()
     try:
         async with AsyncSessionLocal() as db:
             db.add_all([*users, inactive, gym_class])
+            await db.flush()
+            owned_user_ids = tuple(user.id for user in [*users, inactive])
+            owned_class_ids = (gym_class.id,)
             await db.commit()
         identities = {user.role.value: user.id for user in users}
         tokens = {
@@ -108,10 +113,10 @@ async def actors() -> AsyncIterator[SecurityActors]:
             tokens=tokens,
         )
     finally:
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(
-            user_ids=owned_user_ids,
-            gym_class_ids=(gym_class.id,),
-        ))
+        if owned_user_ids:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=owned_user_ids, gym_class_ids=owned_class_ids,
+            ))
 
 
 @pytest.mark.parametrize("supplied_role", ["admin", "teacher", "front_desk", "client"])
@@ -462,6 +467,26 @@ async def test_cleanup_joins_original_despite_repeated_caller_cancellation() -> 
         with pytest.raises(asyncio.CancelledError):
             await owner
     assert finished.is_set()
+
+
+async def test_insert_capture_cleans_actual_commit_after_synthetic_lost_ack() -> None:
+    """A real committed synthetic row must not escape its captured write-set."""
+    await require_postgres15_test_service()
+    identity = uuid.uuid4()
+    email = f"fixture-commit-ack-{identity.hex}@example.com"
+    with pytest.raises(ConnectionError, match="synthetic post-COMMIT ACK loss"):
+        async with capture_http_creations(email=email):
+            async with AsyncSessionLocal() as db:
+                db.add(User(id=identity, email=email,
+                            hashed_password="synthetic-no-login", role=UserRole.client))
+                await db.flush()
+                await db.commit()
+            async with AsyncSessionLocal() as probe:
+                assert await probe.get(User, identity) is not None
+            raise ConnectionError("synthetic post-COMMIT ACK loss")
+    async with AsyncSessionLocal() as probe:
+        assert await probe.get(User, identity) is None
+        assert await probe.scalar(select(User.id).where(User.email == email)) is None
 
 
 async def test_cleanup_timeout_quarantines_and_joins_original(

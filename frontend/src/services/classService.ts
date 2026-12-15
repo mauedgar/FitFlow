@@ -21,7 +21,7 @@ interface LoginPayload {
   password: string;
 }
 
-/** Missing/expired signed cookie: no exact server revocation receipt possible. */
+/** Missing, superseded or mismatched family: no authority for another POST. */
 export class BrowserLogoutProofUnavailable extends Error {
   constructor() {
     super('La credencial del logout ya no está disponible.');
@@ -84,29 +84,36 @@ const classService = {
     });
   },
 
-  async recoverLogoutProof(): Promise<{ csrf_token: string }> {
-    const response = await apiClient.get<{ csrf_token: string }>(
+  async recoverLogoutProof(): Promise<{ csrf_token: string; sid: string }> {
+    const response = await apiClient.get<{ csrf_token: string; sid: string }>(
       '/auth/browser/logout-proof',
     );
     return response.data;
   },
 
-  async logoutBrowserSession(): Promise<void> {
-    // Deprecated compatibility wrapper: never trust a proof captured before
-    // acquiring the Web Lock. Obtain the current proof and revoke atomically.
-    await this.retryBrowserLogoutFromCookie();
+  async logoutBrowserSession(
+    expectedFamily: string | null, canRevoke: () => boolean, onConfirmed?: () => void,
+  ): Promise<void> {
+    // Compatibility entry point cannot bypass the exact-family precondition.
+    await this.retryBrowserLogoutFromCookie(expectedFamily, canRevoke, onConfirmed);
   },
 
-  async retryBrowserLogoutFromCookie(onConfirmed?: () => void): Promise<void> {
-    // Lock GET proof and POST revocation as one cookie-dependent operation.
-    // Only a 401 at the proof GET proves that no usable signed cookie can
-    // identify the former session; a failed POST remains unconfirmed.
+  async retryBrowserLogoutFromCookie(
+    expectedFamily: string | null, canRevoke: () => boolean, onConfirmed?: () => void,
+  ): Promise<void> {
+    // The pending intent and its signed family must both remain current.
+    // A known receipt, superseded intent or different family never POSTs.
+    // HMAC still binds the actual POST cookie to the signed proof.
     await withExclusiveBrowserCookie(async (signal) => {
+      if (!expectedFamily || !canRevoke()) throw new BrowserLogoutProofUnavailable();
       let csrf: string;
       try {
-        const proof = await apiClient.get<{ csrf_token: string }>(
+        const proof = await apiClient.get<{ csrf_token: string; sid: string }>(
           '/auth/browser/logout-proof', { signal },
         );
+        if (proof.data.sid !== expectedFamily || !canRevoke()) {
+          throw new BrowserLogoutProofUnavailable();
+        }
         csrf = proof.data.csrf_token;
       } catch (error) {
         if (axios.isAxiosError(error) && error.response?.status === 401) {
@@ -114,6 +121,7 @@ const classService = {
         }
         throw error;
       }
+      if (!canRevoke()) throw new BrowserLogoutProofUnavailable();
       const response = await apiClient.post<void>(
         '/auth/browser/logout', undefined,
         { headers: { 'X-CSRF-Token': csrf }, signal },

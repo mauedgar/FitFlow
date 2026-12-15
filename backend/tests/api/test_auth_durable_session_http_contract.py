@@ -47,6 +47,7 @@ async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
     subject = uuid.uuid4()
     email = f"durable-login-{subject.hex}@example.com"
     password = "SyntheticModernSession!123"
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(
@@ -54,10 +55,13 @@ async def account() -> AsyncIterator[tuple[uuid.UUID, str, str]]:
                 hashed_password=security.get_password_hash(password),
                 role=UserRole.client, active=True,
             ))
+            await db.flush()
+            created = True
             await db.commit()
         yield subject, email, password
     finally:
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(subject,)))
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(subject,)))
 
 
 async def new_session(client: httpx.AsyncClient, email: str, password: str) -> tuple[str, str]:

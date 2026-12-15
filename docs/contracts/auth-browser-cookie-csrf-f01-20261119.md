@@ -243,3 +243,51 @@ stalled-network test is retained. These are candidate tests, not claims
 of deployment or independent review. A historical receipt is retained
 only within the existing bounded 128-operation history; no indefinite
 confirmation retention or provider-enforced callback deadline is claimed.
+
+## IR034 F01/F02 — exact-family authorization of pending logout (candidate)
+
+This successor supersedes earlier statements that recovery can act on the
+current cookie without binding it to the originating intent. A pending
+operation carries the canonical nonsecret signed SID from the local accepted
+access JWT; peers adopt only the existing shared pending operation and its
+SID. Storage holds operation/SID identifiers, never JWT or CSRF proof. A
+historical pending marker without binding cannot acquire authority by
+reading the current cookie. GET /auth/browser/logout-proof returns the
+verified signed cookie SID alongside HMAC proof, not an access token
+or revocation receipt. Within the exclusive Web Lock the provider checks
+current local operation, generation, shared pending identity and known
+confirmation before acquiring proof and again before POST. A mismatch,
+superseded operation or known receipt cannot cause another revocation POST.
+Actual cookie/CSRF binding still applies at the server. Only observed 204
+can write a new confirmation; a known prior receipt may settle locally.
+Unbound or mismatched operations settle unconfirmed, not as new ACKs.
+The compatibility entry requires the same exact-family arguments. Malformed
+non-ASCII CSRF is rejected with controlled HTTP403 before mutation.
+Regression sources cover a genuine prior peer 204 followed by a replacement
+family and missed storage events, and a controlled direct API rotation with
+unchanged old pending epoch but a different signed SID. The replacement
+family remains authorized and no new logout POST is permitted. The raw
+non-ASCII header tests cover refresh and logout. No actual CI or independent
+successor review is claimed by this source preparation. No change to
+PostgreSQL ledger authority, retained operations or deployment policy.
+
+## IR034 A01–A03 — bounded regression and denial policy (candidate)
+
+The affected auth, booking and synthetic domain fixtures record exact owned
+roots only after successful flush, before COMMIT. Teardown covers setup and
+test failures and joins the existing scoped cleanup helper. An actual committed
+synthetic row followed by a simulated lost acknowledgment exercises cleanup
+and independent postcondition reads. The formerly seed-only domain fixtures
+now have per-test cleanup; the weekly empty-window oracle checks its actual
+precondition, and the extra historical session has its own exact cleanup.
+This is not a global database reset or proof of isolation of unrelated tests.
+The existing local disposable PostgreSQL 15 guard remains required.
+
+Explicit controlled denials raised by the auth router and browser-session
+guards carry Cache-Control: no-store, preserving status, detail and challenge
+headers. Negative HTTP oracles cover origin, CSRF (including non-ASCII),
+missing refresh cookie, conflict, unavailable persistence and login failure.
+Framework-generated validation errors, dependency-level denials outside these
+handlers and infrastructure errors are not certified by this bounded policy.
+All changes remain subject to exact-candidate validation and independent
+composition; no historical partial verdict is converted into PASS.

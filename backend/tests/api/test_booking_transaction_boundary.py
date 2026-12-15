@@ -59,6 +59,7 @@ async def booking_fixture() -> AsyncIterator[tuple[UUID, str]]:
     schedule_id = uuid.uuid4()
     class_session_id = uuid.uuid4()
     client_email = f"booking-boundary-client-{token}@example.com"
+    created = False
 
     try:
         async with AsyncSessionLocal() as db:
@@ -131,16 +132,18 @@ async def booking_fixture() -> AsyncIterator[tuple[UUID, str]]:
             )
             await db.flush()
             session_id = class_session.id
+            created = True
             await db.commit()
         access_token = await committed_access(client_user_id, UserRole.client.value)
         yield session_id, access_token
     finally:
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(
-            user_ids=(teacher_user_id, client_user_id),
-            class_session_ids=(class_session_id,),
-            class_schedule_ids=(schedule_id,),
-            gym_class_ids=(gym_class_id,),
-        ))
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=(teacher_user_id, client_user_id),
+                class_session_ids=(class_session_id,),
+                class_schedule_ids=(schedule_id,),
+                gym_class_ids=(gym_class_id,),
+            ))
 
 
 async def _post_booking(
@@ -215,6 +218,7 @@ async def test_booking_creation_allows_reference_capacity_overflow(
     session_id, access_token = booking_fixture
 
     extra_user_id = uuid.uuid4()
+    created_extra = False
     try:
         async with AsyncSessionLocal() as db:
             class_session = await db.get(ClassSession, session_id)
@@ -236,6 +240,7 @@ async def test_booking_creation_allows_reference_capacity_overflow(
             )
             db.add(existing_client)
             await db.flush()
+            created_extra = True
             db.add(
                 Booking(
                     client_id=existing_client.id,
@@ -274,9 +279,10 @@ async def test_booking_creation_allows_reference_capacity_overflow(
             )) is not None
     finally:
         # This user was explicitly minted by THIS test, not inferred from Booking.
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(
-            user_ids=(extra_user_id,),
-        ))
+        if created_extra:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=(extra_user_id,),
+            ))
 
 
 @pytest.mark.api

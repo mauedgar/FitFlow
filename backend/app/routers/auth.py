@@ -39,6 +39,17 @@ from app.services.user_service import get_by_email as user_get_by_email, to_user
 logger = logging.getLogger("fitflow.auth")
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+
+def _auth_denial(
+    status_code: int, detail: str, headers: dict[str, str] | None = None,
+) -> HTTPException:
+    """Keep controlled auth denials non-cacheable, preserving challenge headers."""
+    return HTTPException(
+        status_code=status_code, detail=detail,
+        headers={**(headers or {}), "Cache-Control": "no-store"},
+    )
+
+
 @router.post("/token", response_model=TokenPair, status_code=status.HTTP_200_OK)
 async def login_for_tokens(
     *,
@@ -51,18 +62,18 @@ async def login_for_tokens(
         user = await user_get_by_email(db=db, email=form_data.username)
     except ExternalServiceError as exc:
         logger.warning("API login dependency unavailable")
-        raise HTTPException(
+        raise _auth_denial(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Persistencia de sesiones no disponible.",
         ) from exc
     except SQLAlchemyError as exc:
-        raise HTTPException(
+        raise _auth_denial(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Persistencia de sesiones no disponible.",
         ) from exc
     except Exception as exc:
         logger.error("Unexpected get_by_email failure during login")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error interno") from exc
+        raise _auth_denial(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error interno") from exc
 
     if (
         user is None
@@ -71,7 +82,7 @@ async def login_for_tokens(
         or not security.verify_password(form_data.password, user.hashed_password)
     ):
         logger.warning("Failed durable API login authentication")
-        raise HTTPException(
+        raise _auth_denial(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Correo o contraseña incorrectos",
             headers={"WWW-Authenticate": "Bearer"},
@@ -92,7 +103,7 @@ async def login_for_tokens(
         )
     except Exception as exc:
         logger.error("Durable API login registration not confirmed")
-        raise HTTPException(
+        raise _auth_denial(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Persistencia de sesiones no disponible.",
         ) from exc
@@ -112,7 +123,7 @@ async def refresh_access_token(
     """Only PostgreSQL-backed SID sessions may refresh; Redis is never read."""
     payload = security.decode_token(token_request.refresh_token)
     if not security.is_modern_refresh_token_payload(payload):
-        raise HTTPException(status_code=401, detail="Refresh de sesión inválido.")
+        raise _auth_denial(status_code=401, detail="Refresh de sesión inválido.")
     return await refresh_durable_session(
         response=response, token_request=token_request, db=db,
     )
@@ -128,11 +139,11 @@ async def logout(
     """Only owner-authenticated durable PostgreSQL SID logout is supported."""
     payload = security.decode_token(token_request.refresh_token)
     if not security.is_refresh_token_payload(payload):
-        raise HTTPException(status_code=400, detail="Refresh token inválido.")
+        raise _auth_denial(status_code=400, detail="Refresh token inválido.")
     if not security.is_modern_refresh_token_payload(payload):
-        raise HTTPException(status_code=401, detail="Refresh de sesión inválido.")
+        raise _auth_denial(status_code=401, detail="Refresh de sesión inválido.")
     if str(current_user.id) != str(payload["sub"]):
-        raise HTTPException(status_code=403, detail="No autorizado para invalidar este token.")
+        raise _auth_denial(status_code=403, detail="No autorizado para invalidar este token.")
     await logout_durable_session(token_request=token_request, db=db)
 
 
@@ -146,7 +157,7 @@ async def get_me(
         return to_user_public(current_user)
     except Exception as exc:
         logger.exception("Error converting user to public for user=%s", getattr(current_user, "id", None))
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error interno") from exc
+        raise _auth_denial(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error interno") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -166,19 +177,19 @@ async def create_durable_login(
         user = await user_get_by_email(db=db, email=form_data.username)
     except ExternalServiceError as exc:
         logger.warning("Durable login dependency unavailable")
-        raise HTTPException(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
+        raise _auth_denial(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
     except SQLAlchemyError as exc:
-        raise HTTPException(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
+        raise _auth_denial(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
     except Exception as exc:
         logger.error("Unexpected get_by_email failure during durable login")
-        raise HTTPException(status_code=500, detail="Error interno") from exc
+        raise _auth_denial(status_code=500, detail="Error interno") from exc
     if (
         user is None
         or not user.active
         or user.deleted_at is not None
         or not security.verify_password(form_data.password, user.hashed_password)
     ):
-        raise HTTPException(
+        raise _auth_denial(
             status_code=401, detail="Correo o contraseña incorrectos",
             headers={"WWW-Authenticate": "Bearer"},
         )
@@ -196,7 +207,7 @@ async def create_durable_login(
         )
     except Exception as exc:
         logger.error("Durable login registration could not be confirmed")
-        raise HTTPException(
+        raise _auth_denial(
             status_code=503, detail="Persistencia de sesiones no disponible."
         ) from exc
     response.headers["Cache-Control"] = "no-store"
@@ -214,30 +225,30 @@ async def refresh_durable_session(
     refresh_token = token_request.refresh_token
     payload = security.decode_token(refresh_token)
     if not security.is_modern_refresh_token_payload(payload):
-        raise HTTPException(status_code=401, detail="Refresh de sesión inválido.")
+        raise _auth_denial(status_code=401, detail="Refresh de sesión inválido.")
     try:
         allowed = await session_ledger.is_active(
             db, sid=payload["sid"], subject=payload["sub"],
             refresh_token=refresh_token, for_update=True,
         )
     except SQLAlchemyError as exc:
-        raise HTTPException(
+        raise _auth_denial(
             status_code=503, detail="Persistencia de sesiones no disponible."
         ) from exc
     if not allowed:
-        raise HTTPException(status_code=401, detail="Sesión no registrada o revocada.")
+        raise _auth_denial(status_code=401, detail="Sesión no registrada o revocada.")
 
     try:
         uid = UUID(payload["sub"])
         user = await user_crud.get(db, obj_id=uid)
     except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=401, detail="Refresh de sesión inválido.") from exc
+        raise _auth_denial(status_code=401, detail="Refresh de sesión inválido.") from exc
     except SQLAlchemyError as exc:
-        raise HTTPException(
+        raise _auth_denial(
             status_code=503, detail="Persistencia de sesiones no disponible."
         ) from exc
     if user is None or not user.active or user.deleted_at is not None:
-        raise HTTPException(status_code=401, detail="Usuario inactivo o eliminado.")
+        raise _auth_denial(status_code=401, detail="Usuario inactivo o eliminado.")
     access_token = security.create_access_token(
         {"sub": str(user.id), "role": user.role.value, "sid": payload["sid"]}
     )
@@ -262,19 +273,19 @@ async def logout_durable_session(
         # expired signed modern refresh may only ACK an earlier exact COMMIT.
         payload = security.decode_token(token)
         if security.is_refresh_token_payload(payload) and "sid" not in payload:
-            raise HTTPException(
+            raise _auth_denial(
                 status_code=409, detail="Token legado: requiere reautenticación.",
             )
-        raise HTTPException(status_code=400, detail="Refresh de sesión inválido.")
+        raise _auth_denial(status_code=400, detail="Refresh de sesión inválido.")
     try:
         outcome = await session_ledger.revoke(db, refresh_token=token)
     except Exception as exc:
         logger.exception("Durable session logout cannot confirm PostgreSQL COMMIT")
-        raise HTTPException(
+        raise _auth_denial(
             status_code=503, detail="Revocación durable no confirmada."
         ) from exc
     if outcome not in {"COMMITTED", "ALREADY_COMMITTED"}:
-        raise HTTPException(status_code=401, detail="Sesión inexistente o inválida.")
+        raise _auth_denial(status_code=401, detail="Sesión inexistente o inválida.")
 
 
 # Browser-cookie flow: never serialize the signed refresh JWT into JS-visible JSON.
@@ -286,22 +297,22 @@ async def _browser_access(
     """Validate signed purpose, exact session digest and current persisted role."""
     payload = security.decode_token(refresh_token)
     if not security.is_modern_refresh_token_payload(payload):
-        raise HTTPException(status_code=401, detail="Sesión de navegador inválida.")
+        raise _auth_denial(status_code=401, detail="Sesión de navegador inválida.")
     try:
         active = await session_ledger.is_active(
             db, sid=payload["sid"], subject=payload["sub"],
             refresh_token=refresh_token, for_update=for_update,
         )
         if not active:
-            raise HTTPException(status_code=401, detail="Sesión revocada o expirada.")
+            raise _auth_denial(status_code=401, detail="Sesión revocada o expirada.")
         uid = UUID(payload["sub"])
         user = await user_crud.get(db, obj_id=uid)
     except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=401, detail="Sesión de navegador inválida.") from exc
+        raise _auth_denial(status_code=401, detail="Sesión de navegador inválida.") from exc
     except SQLAlchemyError as exc:
-        raise HTTPException(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
+        raise _auth_denial(status_code=503, detail="Persistencia de sesiones no disponible.") from exc
     if user is None or not user.active or user.deleted_at is not None:
-        raise HTTPException(status_code=401, detail="Usuario no autorizado.")
+        raise _auth_denial(status_code=401, detail="Usuario no autorizado.")
     access = security.create_access_token(
         {"sub": str(user.id), "role": user.role.value, "sid": payload["sid"]}
     )
@@ -327,7 +338,7 @@ async def browser_cookie_login(
     prior_cookie = request.cookies.get(browser_session.COOKIE_NAME)
     if (prior_cookie and
             session_ledger.signed_refresh_family_for_replay(prior_cookie) is not None):
-        raise HTTPException(
+        raise _auth_denial(
             status_code=409,
             detail="Confirmá la revocación del logout anterior antes de iniciar otra sesión.",
         )
@@ -373,11 +384,13 @@ async def browser_logout_proof(
     signed = browser_session.cookie_refresh_token(request)
     # A signed expired refresh is proof of the exact family for retry only,
     # never a bearer credential or permission to mint another access token.
-    if session_ledger.signed_refresh_family_for_replay(signed) is None:
-        raise HTTPException(status_code=401, detail="Cookie de sesión inválida.")
+    family = session_ledger.signed_refresh_family_for_replay(signed)
+    if family is None:
+        raise _auth_denial(status_code=401, detail="Cookie de sesión inválida.")
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Origin"
-    return {"csrf_token": browser_session.csrf_value(signed)}
+    # SID identifies the signed family; it is neither a bearer nor an ACK.
+    return {"csrf_token": browser_session.csrf_value(signed), "sid": str(family[0])}
 
 
 @router.post("/browser/refresh", status_code=status.HTTP_200_OK)
@@ -406,12 +419,12 @@ async def browser_cookie_logout(
     token = browser_session.cookie_refresh_token(request)
     browser_session.verify_state_change(request, token)
     if session_ledger.signed_refresh_family_for_replay(token) is None:
-        raise HTTPException(status_code=401, detail="Sesión de navegador inválida.")
+        raise _auth_denial(status_code=401, detail="Sesión de navegador inválida.")
     try:
         outcome = await session_ledger.revoke(db, refresh_token=token)
     except Exception as exc:
         logger.exception("Browser logout PostgreSQL ACK not confirmed")
-        raise HTTPException(status_code=503, detail="Logout no confirmado.") from exc
+        raise _auth_denial(status_code=503, detail="Logout no confirmado.") from exc
     if outcome not in {"COMMITTED", "ALREADY_COMMITTED"}:
-        raise HTTPException(status_code=401, detail="Sesión revocada o inválida.")
+        raise _auth_denial(status_code=401, detail="Sesión revocada o inválida.")
     browser_session.clear_refresh_cookie(response)

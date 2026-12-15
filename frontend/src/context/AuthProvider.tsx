@@ -13,6 +13,7 @@ const LEGACY_ACCESS = "access_token";
 const PENDING_LOGOUT = "fitflow_logout_pending";
 const PENDING_CSRF = "fitflow_logout_csrf";
 const PENDING_OPERATION = "fitflow_logout_operation";
+const PENDING_FAMILY = "fitflow_logout_family";
 const CONFIRMED_OPERATION = "fitflow_logout_confirmed_operation";
 const CONFIRMED_HISTORY = "fitflow_logout_confirmed_history";
 const MAX_CONFIRMED_HISTORY = 128;
@@ -21,6 +22,17 @@ const SYNC_KEY = AUTH_SYNC_KEY;
 /** A server-confirmed operation UUID is never a bearer/CSRF credential. */
 const signalOperation = (epoch: string | null): string | null =>
   epoch?.split("|")[2] || null;
+// A canonical UUID4 SID is an identifier, never a credential.
+const validFamily = (sid: unknown): sid is string =>
+  typeof sid === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(sid);
+const signalFamily = (epoch: string | null): string | null => {
+  const sid = epoch?.startsWith("logout-pending|") ? epoch.split("|")[3] : null;
+  return validFamily(sid) ? sid : null;
+};
+const storePendingFamily = (sid: string | null): void => {
+  if (validFamily(sid)) sessionStorage.setItem(PENDING_FAMILY, sid);
+  else sessionStorage.removeItem(PENDING_FAMILY);
+};
 const confirmedHistory = (): string[] => {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(CONFIRMED_HISTORY) || "[]");
@@ -43,10 +55,12 @@ const clearPendingLogout = (): void => {
   sessionStorage.removeItem(PENDING_LOGOUT);
   sessionStorage.removeItem(PENDING_CSRF);
   sessionStorage.removeItem(PENDING_OPERATION);
+  sessionStorage.removeItem(PENDING_FAMILY);
 };
 /** Broadcast only nonsecret state changes across tabs. */
-const notifyOtherTabs = (action: string, operation: string = crypto.randomUUID()): void => {
-  localStorage.setItem(SYNC_KEY, `${action}|${Date.now()}|${operation}`);
+const notifyOtherTabs = (action: string, operation: string = crypto.randomUUID(), family: string | null = null): void => {
+  const binding = action === "logout-pending" && validFamily(family) ? `|${family}` : "";
+  localStorage.setItem(SYNC_KEY, `${action}|${Date.now()}|${operation}${binding}`);
 };
 
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
@@ -103,6 +117,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       const sharedOperation = signalOperation(sharedEpoch);
       if (sharedOperation) {
         sessionStorage.setItem(PENDING_OPERATION, sharedOperation);
+        storePendingFamily(signalFamily(sharedEpoch));
         sessionStorage.setItem(PENDING_LOGOUT, '1');
       }
     }
@@ -117,8 +132,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         setLogoutConfirmation('confirmed');
       } else {
         needsOrphanRecovery.current = true;
-        csrfRef.current = sessionStorage.getItem(PENDING_CSRF);
-        setCsrfToken(csrfRef.current);
+        sessionStorage.removeItem(PENDING_CSRF);
+        csrfRef.current = null;
+        setCsrfToken(null);
         setLogoutConfirmation('pending');
       }
       setIsLoadingAuth(false);
@@ -203,6 +219,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         needsOrphanRecovery.current = true;
         sessionStorage.setItem(PENDING_LOGOUT, "1");
         if (operation) sessionStorage.setItem(PENDING_OPERATION, operation);
+        else sessionStorage.removeItem(PENDING_OPERATION);
+        storePendingFamily(signalFamily(eventEpoch));
         // CSRF belongs to the original tab's cookie snapshot. Never copy
         // that stale proof into another tab after an auth generation change.
         sessionStorage.removeItem(PENDING_CSRF);
@@ -268,7 +286,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     if (!csrf || !accessToken) return false; // No access-only/legacy login.
     try {
       const parsed = jwtDecode<TokenPayload>(accessToken);
-      if (!parsed.role || !parsed.sub ||
+      if (!parsed.role || !parsed.sub || !validFamily(parsed.sid) ||
           typeof parsed.exp !== 'number' ||
           parsed.exp * 1000 <= Date.now()) return false;
     } catch { return false; }
@@ -294,17 +312,25 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     if (retryLogoutInFlight.current) return retryLogoutInFlight.current;
     const expectedGeneration = getAuthSessionGeneration();
     const storedOperation = sessionStorage.getItem(PENDING_OPERATION);
-    // An old pending tab may lack an operation ID after an upgrade.
-    // Establish a nonsecret ID before attempting signed-cookie revocation.
+    // Unbound historical markers cannot gain authority from the current cookie.
     const operation = storedOperation ?? crypto.randomUUID();
     if (!storedOperation && sessionStorage.getItem(PENDING_LOGOUT) === '1') {
       sessionStorage.setItem(PENDING_OPERATION, operation);
-      notifyOtherTabs("logout-pending", operation);
+      storePendingFamily(null);
     }
+    const pendingFamily = sessionStorage.getItem(PENDING_FAMILY);
+    const expectedFamily = validFamily(pendingFamily) ? pendingFamily : null;
     const activeOperation = (): boolean =>
       getAuthSessionGeneration() === expectedGeneration &&
       sessionStorage.getItem(PENDING_LOGOUT) === '1' &&
-      sessionStorage.getItem(PENDING_OPERATION) === operation;
+      sessionStorage.getItem(PENDING_OPERATION) === operation &&
+      sessionStorage.getItem(PENDING_FAMILY) === pendingFamily;
+    const canRevoke = (): boolean => {
+      const epoch = localStorage.getItem(SYNC_KEY);
+      return !!storedOperation && !!expectedFamily && activeOperation() &&
+        !isConfirmedLogout(operation) && signalOperation(epoch) === operation &&
+        signalFamily(epoch) === expectedFamily;
+    };
     const confirmLocal = (): void => {
       locallyConfirmedOperation.current = operation;
       needsOrphanRecovery.current = false;
@@ -315,7 +341,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     };
     const task = (async (): Promise<void> => {
       try {
-        await classService.retryBrowserLogoutFromCookie(() => {
+        await classService.retryBrowserLogoutFromCookie(expectedFamily, canRevoke, () => {
           // Only a real HTTP 204 records an ACK. Do so BEFORE releasing the
           // shared Web Lock so that queued proof-401 responses cannot win.
           if (operation) {
@@ -330,7 +356,6 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         });
         if (!activeOperation()) return; // Never erase a newer identity.
         confirmLocal();
-        if (!operation) notifyOtherTabs("logout-confirmed");
       } catch (error) {
         if (operation && isConfirmedLogout(operation)) {
           // Another tab got HTTP 204; a subsequent missing cookie is not
@@ -399,9 +424,16 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     // reached this tab. Simultaneous new IDs can still race; the event guard
     // above keeps each original distinct rather than inventing equivalence.
     const epoch = localStorage.getItem(SYNC_KEY);
-    const sharedOperation = epoch?.startsWith("logout-pending|") ? signalOperation(epoch) : null;
+    let family: string | null = null;
+    try {
+      const sid = token ? jwtDecode<TokenPayload>(token).sid : null;
+      if (validFamily(sid)) family = sid;
+    } catch { /* No signed local family identity: fail closed. */ }
+    const sharedFamily = signalFamily(epoch);
+    const sharedOperation = family && sharedFamily === family ? signalOperation(epoch) : null;
     const operation = sharedOperation ?? crypto.randomUUID();
     sessionStorage.setItem(PENDING_OPERATION, operation);
+    storePendingFamily(family);
     sessionStorage.setItem(PENDING_LOGOUT, '1');
     localStorage.removeItem(LEGACY_ACCESS);
     setToken(null);
@@ -409,11 +441,12 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     setUserRole(null);
     delete apiClient.defaults.headers.common["Authorization"];
     queryClient.clear();
-    // A missing in-memory CSRF does not prove the HttpOnly cookie is absent.
-    // Always attempt an exact cookie-bound server logout before concluding.
+    // The accepted local signed family, not the latest cookie, owns this intent.
     sessionStorage.removeItem(PENDING_CSRF);
     setLogoutConfirmation('pending');
-    if (!sharedOperation) notifyOtherTabs("logout-pending", operation);
+    if (!sharedOperation && family && !epoch?.startsWith("logout-pending|")) {
+      notifyOtherTabs("logout-pending", operation, family);
+    }
     void retryLogout();
   };
 

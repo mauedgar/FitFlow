@@ -600,7 +600,7 @@ async function verifyDistinctPendingLogoutPreservesOriginalReceipt(browser) {
     });
     assert.notEqual(foreign, original);
     await origin.waitForFunction(operation => window.__ffConflictSignals.some(value =>
-      value.startsWith('logout-pending|') && value.endsWith('|' + operation)), foreign);
+      value.startsWith('logout-pending|') && value.split('|')[2] === operation), foreign);
     assert.equal(await origin.evaluate(() =>
       sessionStorage.getItem('fitflow_logout_operation')), original,
       'Distinct peer pending must not replace the original operation');
@@ -636,6 +636,120 @@ async function verifyDistinctPendingLogoutPreservesOriginalReceipt(browser) {
   } finally {
     release?.();
     await context.close();
+  }
+}
+
+
+async function verifyOldLogoutCannotRevokeReplacement(browser) {
+  // Actual peer 204, deliberately missed terminal events, live new family.
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const stale = await context.newPage();
+  const peer = await context.newPage();
+  try {
+    await stale.addInitScript(() => {
+      window.addEventListener('storage', event => {
+        if (window.__ffMissAuthSignals && event.key === 'fitflow_browser_auth_epoch') {
+          event.stopImmediatePropagation();
+        }
+      }, true);
+    });
+    await login(stale, email);
+    await stale.getByRole('heading', { name: 'Panel de administración' }).waitFor();
+    const old = await activeAccessToken(stale);
+    assert.ok(old);
+    await peer.goto(WEB + '/admin');
+    await peer.getByRole('heading', { name: 'Panel de administración' }).waitFor();
+    await stale.evaluate(() => { window.__ffMissAuthSignals = true; });
+    await stale.route('**/auth/browser/logout', route => route.abort());
+    const ack = peer.waitForResponse(response =>
+      response.url() === API + '/auth/browser/logout' && response.status() === 204);
+    await stale.getByRole('button', { name: 'Menú de perfil' }).click();
+    await stale.getByRole('menuitem', { name: 'Cerrar Sesión' }).click();
+    await stale.getByRole('button', { name: 'Reintentar salida segura' }).waitFor();
+    await within(ack, 'genuine peer receipt for original family');
+    await peer.waitForFunction(() => sessionStorage.getItem('fitflow_logout_pending') === null);
+    const operation = await stale.evaluate(() => sessionStorage.getItem('fitflow_logout_operation'));
+    assert.ok(operation);
+    assert.equal(await peer.evaluate(() =>
+      localStorage.getItem('fitflow_logout_confirmed_operation')), operation);
+    assert.equal((await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + old },
+    })).status, 401);
+    await peer.goto(WEB + '/login');
+    await loginWithNewSignedSession(peer);
+    const replacement = await activeAccessToken(peer);
+    assert.ok(replacement && replacement !== old);
+    await stale.unroute('**/auth/browser/logout');
+    let recoveryPosts = 0;
+    await stale.route('**/auth/browser/logout', route => {
+      recoveryPosts++;
+      return route.continue();
+    });
+    assert.equal(await stale.evaluate(() => sessionStorage.getItem('fitflow_logout_pending')), '1');
+    await stale.getByRole('button', { name: 'Reintentar salida segura' }).click();
+    await stale.waitForFunction(() => sessionStorage.getItem('fitflow_logout_pending') === null);
+    assert.equal(recoveryPosts, 0, 'Known old receipt cannot authorize a replacement logout');
+    assert.equal((await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + replacement },
+    })).status, 200);
+  } finally {
+    await context.close();
+  }
+
+  // Direct synthetic API setup rotates the cookie without changing the old
+  // pending epoch or creating a client receipt. SID mismatch must deny POST.
+  const isolated = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await isolated.newPage();
+  try {
+    await login(page, email);
+    await page.getByRole('heading', { name: 'Panel de administración' }).waitFor();
+    await page.route('**/auth/browser/logout', route => route.abort());
+    await page.getByRole('button', { name: 'Menú de perfil' }).click();
+    await page.getByRole('menuitem', { name: 'Cerrar Sesión' }).click();
+    await page.getByRole('button', { name: 'Reintentar salida segura' }).waitFor();
+    await page.evaluate(() => navigator.locks.request('fitflow-auth-cookie-write', async () => {}));
+    const saved = await page.evaluate(() => ({
+      operation: sessionStorage.getItem('fitflow_logout_operation'),
+      sid: sessionStorage.getItem('fitflow_logout_family'),
+      epoch: localStorage.getItem('fitflow_browser_auth_epoch'),
+    }));
+    assert.ok(saved.operation && saved.sid && saved.epoch);
+    const proof = await isolated.request.get(API + '/auth/browser/logout-proof', {
+      headers: { Origin: WEB },
+    });
+    assert.equal(proof.status(), 200);
+    const body = await proof.json();
+    assert.equal(body.sid, saved.sid);
+    assert.equal((await isolated.request.post(API + '/auth/browser/logout', {
+      headers: { Origin: WEB, 'X-CSRF-Token': body.csrf_token },
+    })).status(), 204);
+    const replacement = await isolated.request.post(API + '/auth/browser/token', {
+      headers: { Origin: WEB }, form: { username: email, password },
+    });
+    assert.equal(replacement.status(), 200);
+    const newAccess = (await replacement.json()).access_token;
+    const newProof = await isolated.request.get(API + '/auth/browser/logout-proof', {
+      headers: { Origin: WEB },
+    });
+    assert.equal(newProof.status(), 200);
+    assert.notEqual((await newProof.json()).sid, saved.sid);
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_browser_auth_epoch')), saved.epoch);
+    await page.unroute('**/auth/browser/logout');
+    let posts = 0;
+    await page.route('**/auth/browser/logout', route => {
+      posts++;
+      return route.continue();
+    });
+    await page.getByRole('button', { name: 'Reintentar salida segura' }).click();
+    await page.waitForFunction(() => sessionStorage.getItem('fitflow_logout_pending') === null);
+    assert.equal(posts, 0, 'Mismatched signed family cannot reach revocation POST');
+    await page.getByText('La cookie de sesión ya no está disponible.', { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('fitflow_logout_confirmed_operation')), null);
+    assert.equal((await fetch(API + '/auth/me', {
+      headers: { Authorization: 'Bearer ' + newAccess },
+    })).status, 200, 'Replacement durable family remains live');
+  } finally {
+    await isolated.close();
   }
 }
 
@@ -1520,6 +1634,7 @@ async function run() {
     await verifyCrossTabLogoutAckDominatesQueuedMissingProof(browser);
     await verifyDistinctPendingLogoutPreservesOriginalReceipt(browser);
     await verifyEarlierRealLogoutReceiptSurvivesLaterConfirmedFamily(browser);
+    await verifyOldLogoutCannotRevokeReplacement(browser);
     await verifyNon204LogoutCannotInventAck(browser);
     await verifyLateLoginResponseRejectedAfterCrossTabLogout(browser);
     await verifyQueuedLoginCannotResurrectAfterRealLogout(browser);

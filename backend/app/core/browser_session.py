@@ -34,7 +34,10 @@ def _origin(request: Request) -> None:
         or urlsplit(origin).scheme not in {"http", "https"}
         or request.headers.get("sec-fetch-site") == "cross-site"
     ):
-        raise HTTPException(status_code=403, detail="Origen de sesión no autorizado.")
+        raise HTTPException(
+            status_code=403, detail="Origen de sesión no autorizado.",
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def require_credential_read_origin(request: Request) -> None:
@@ -51,7 +54,10 @@ def require_credential_read_origin(request: Request) -> None:
         request.headers.get("sec-fetch-site") != "same-origin"
         or request.headers.get("sec-fetch-mode") not in {"cors", "same-origin"}
     ):
-        raise HTTPException(status_code=403, detail="Origen de lectura no autorizado.")
+        raise HTTPException(
+            status_code=403, detail="Origen de lectura no autorizado.",
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def csrf_value(refresh_token: str) -> str:
@@ -69,9 +75,13 @@ def verify_state_change(request: Request, refresh_token: str) -> None:
     if (
         supplied is None
         or len(supplied) != 64
+        or not supplied.isascii()
         or not compare_digest(supplied, csrf_value(refresh_token))
     ):
-        raise HTTPException(status_code=403, detail="CSRF inválido o ausente.")
+        raise HTTPException(
+            status_code=403, detail="CSRF inválido o ausente.",
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def require_login_origin(request: Request) -> None:
@@ -82,7 +92,10 @@ def require_login_origin(request: Request) -> None:
 def cookie_refresh_token(request: Request) -> str:
     token = request.cookies.get(COOKIE_NAME)
     if not isinstance(token, str) or not token:
-        raise HTTPException(status_code=401, detail="Sesión de navegador ausente.")
+        raise HTTPException(
+            status_code=401, detail="Sesión de navegador ausente.",
+            headers={"Cache-Control": "no-store"},
+        )
     return token
 
 

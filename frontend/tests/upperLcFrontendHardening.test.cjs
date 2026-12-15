@@ -44,8 +44,8 @@ test('Browser login blocks while durable logout is pending and synchronizes tabs
   assert.match(page, /disabled=\{loginMutation\.isPending \|\| logoutConfirmation === ['"]pending['"]\}/);
   assert.match(provider, /window\.addEventListener\("storage", onSharedSession\)/);
   assert.match(provider, /advanceAuthSessionGeneration\(\)/);
-  assert.match(provider, /notifyOtherTabs\("logout-pending", operation\)/);
-  assert.match(provider, /notifyOtherTabs\("logout-confirmed"\)/);
+  assert.match(provider, /notifyOtherTabs\("logout-pending", operation, family\)/);
+  assert.match(provider, /notifyOtherTabs\("logout-confirmed", operation\)/);
   assert.match(provider, /\[2000, 5000, 10000\]/);
   assert.doesNotMatch(provider, /localStorage\.setItem\(LEGACY_ACCESS, accessToken\)\s*;\s*\/\/.*modern/);
 });
@@ -71,8 +71,8 @@ test('Missing signed logout cookie unblocks login without inventing PostgreSQL A
   assert.ok(provider.includes("error instanceof BrowserLogoutProofUnavailable"));
   assert.ok(provider.includes("setLogoutConfirmation('expired-unconfirmed')"));
   assert.ok(provider.includes('notifyOtherTabs("logout-expired-unconfirmed", operation ?? undefined)'));
-  assert.ok(provider.includes('classService.retryBrowserLogoutFromCookie(() => {'));
-  assert.ok(service.includes('async retryBrowserLogoutFromCookie(onConfirmed?: () => void)'));
+  assert.ok(provider.includes('classService.retryBrowserLogoutFromCookie(expectedFamily, canRevoke, () => {'));
+  assert.ok(service.includes('expectedFamily: string | null, canRevoke: () => boolean, onConfirmed?: () => void'));
   assert.ok(service.includes('withExclusiveBrowserCookie(async (signal) => {'));
   assert.ok(service.includes("error.response?.status === 401"));
   assert.ok(page.includes("logoutConfirmation === 'expired-unconfirmed'"));
@@ -131,15 +131,15 @@ test('Cookie Web Lock requests cooperative cancellation without forced release; 
     .split('async restoreBrowserSession')[0];
   const refresh = service.split('async refreshBrowserSession()')[1]
     .split('async recoverLogoutProof')[0];
-  const retry = service.split('async retryBrowserLogoutFromCookie(onConfirmed?: () => void)')[1]
+  const retry = service.split('async retryBrowserLogoutFromCookie(')[1]
     .split('// --- GymClass Endpoints ---')[0];
   for (const op of [login, refresh, retry]) {
     assert.ok(op.includes('withExclusiveBrowserCookie(async (signal) => {'));
     assert.ok(op.includes('signal'));
   }
-  const legacy = service.split('async logoutBrowserSession()')[1]
+  const legacy = service.split('async logoutBrowserSession(')[1]
     .split('async retryBrowserLogoutFromCookie')[0];
-  assert.ok(legacy.includes('this.retryBrowserLogoutFromCookie()'));
+  assert.ok(legacy.includes('this.retryBrowserLogoutFromCookie(expectedFamily, canRevoke, onConfirmed)'));
   assert.ok(!legacy.includes("X-CSRF-Token"));
 });
 
@@ -223,17 +223,18 @@ test('A real HTTP204 ACK is recorded while the exclusive cookie Web Lock remains
   assert.ok(provider.includes('confirmedHistory().includes(operation)'));
   assert.ok(provider.includes('isConfirmedLogout(operation)'));
   assert.ok(provider.includes('signalOperation(epoch) === operation'));
-  const logout = service.split('async retryBrowserLogoutFromCookie(onConfirmed?: () => void)')[1]
+  const logout = service.split('async retryBrowserLogoutFromCookie(')[1]
     .split('// --- GymClass Endpoints ---')[0];
   assert.ok(logout.includes('withExclusiveBrowserCookie(async (signal) => {'));
-  assert.ok(logout.indexOf('await apiClient.post(') < logout.indexOf('onConfirmed?.();'));
+  assert.ok(logout.indexOf('await apiClient.post<void>(') < logout.indexOf('onConfirmed?.();'));
+  assert.ok(logout.indexOf('proof.data.sid !== expectedFamily || !canRevoke()') < logout.indexOf('await apiClient.post<void>('));
   assert.ok(logout.indexOf('onConfirmed?.();') < logout.indexOf('    });'));
 });
 
 test('Only exact HTTP204 may record a browser logout ACK, even without local pending state', () => {
   const service = load('services/classService.ts');
   const provider = load('context/AuthProvider.tsx');
-  const logout = service.split('async retryBrowserLogoutFromCookie(onConfirmed?: () => void)')[1]
+  const logout = service.split('async retryBrowserLogoutFromCookie(')[1]
     .split('// --- GymClass Endpoints ---')[0];
   assert.ok(logout.includes('response.status !== 204'));
   assert.ok(logout.indexOf('response.status !== 204') < logout.indexOf('onConfirmed?.();'));
@@ -288,4 +289,21 @@ test('Pending logout protects local operation identity before generation changes
   const retry = provider.split('const retryLogout = useCallback')[1]
     .split("// A peer's logout-pending signal")[0];
   assert.ok(retry.includes('epoch?.startsWith("logout-pending|") && signalOperation(epoch) === operation'));
+});
+
+test('Logout checks original operation and signed family before any revocation POST', () => {
+  const p = load('context/AuthProvider.tsx');
+  const s = load('services/classService.ts');
+  const retry = s.split('async retryBrowserLogoutFromCookie(')[1]
+    .split('// --- GymClass Endpoints ---')[0];
+  const lock = retry.indexOf('withExclusiveBrowserCookie(async (signal) => {');
+  const pre = retry.indexOf('if (!expectedFamily || !canRevoke())');
+  const get = retry.indexOf("'/auth/browser/logout-proof'");
+  const match = retry.indexOf('proof.data.sid !== expectedFamily || !canRevoke()');
+  const post = retry.indexOf("'/auth/browser/logout'");
+  assert.ok(lock >= 0 && lock < pre && pre < get && get < match && match < post);
+  assert.ok(p.includes('!isConfirmedLogout(operation) && signalOperation(epoch) === operation'));
+  assert.ok(p.includes('signalFamily(epoch) === expectedFamily'));
+  assert.ok(p.includes('storePendingFamily(signalFamily(eventEpoch))'));
+  assert.ok(p.includes('storePendingFamily(null)'));
 });

@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, time, timedelta
 import httpx
 import pytest
 from fastapi import status
+from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.enums import (
@@ -18,7 +19,10 @@ from app.core.enums import (
     ClassSessionStatus,
     UserRole,
 )
-from auth_session_test_helpers import require_local_test_database, staged_access
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup, require_local_test_database,
+    require_postgres15_test_service, staged_access,
+)
 from app.core.timezone import LOCAL_TZ
 from app.db.models import (
     Booking,
@@ -64,7 +68,9 @@ def _utc(local_dt: datetime) -> datetime:
     return local_dt.astimezone(UTC)
 
 
-async def _seed_weekly_demand_fixture() -> WeeklyDemandFixture:
+@pytest.fixture
+async def weekly_demand_fixture() -> AsyncIterator[WeeklyDemandFixture]:
+    await require_postgres15_test_service()
     marker = uuid.uuid4().hex
     week_start = datetime.now(LOCAL_TZ).date() + timedelta(days=8)
     local_start = datetime.combine(week_start, time.min, tzinfo=LOCAL_TZ)
@@ -178,75 +184,89 @@ async def _seed_weekly_demand_fixture() -> WeeklyDemandFixture:
         for index in range(3)
     ]
 
-    async with AsyncSessionLocal() as db:
-        db.add_all(
-            [
-                *auth_users.values(),
-                teacher,
-                gym_class,
-                schedule,
-                start_boundary,
-                target,
-                open_session,
-                cancelled,
-                completed,
-                closed,
-                inactive,
-                deleted,
-                end_boundary,
-                *booking_clients,
-            ]
-        )
-        await db.flush()
+    owned_users: tuple[uuid.UUID, ...] = ()
+    owned_class_session: tuple[uuid.UUID, ...] = ()
+    owned_class_schedule: tuple[uuid.UUID, ...] = ()
+    owned_gym_class: tuple[uuid.UUID, ...] = ()
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add_all(
+                [
+                    *auth_users.values(),
+                    teacher,
+                    gym_class,
+                    schedule,
+                    start_boundary,
+                    target,
+                    open_session,
+                    cancelled,
+                    completed,
+                    closed,
+                    inactive,
+                    deleted,
+                    end_boundary,
+                    *booking_clients,
+                ]
+            )
+            await db.flush()
+            owned_users = (*(user.id for user in auth_users.values()), teacher.user_id,
+                           *(client.user_id for client in booking_clients))
+            owned_class_session = (start_boundary.id, target.id, open_session.id, cancelled.id,
+                                   completed.id, closed.id, inactive.id, deleted.id, end_boundary.id)
+            owned_class_schedule = (schedule.id,)
+            owned_gym_class = (gym_class.id,)
 
-        db.add_all(
-            [
-                Booking(
-                    client_id=booking_clients[0].id,
-                    class_session_id=target.id,
-                    status=BookingStatus.confirmed,
-                ),
-                Booking(
-                    client_id=booking_clients[1].id,
-                    class_session_id=target.id,
-                    status=BookingStatus.confirmed,
-                ),
-                Booking(
-                    client_id=booking_clients[2].id,
-                    class_session_id=target.id,
-                    status=BookingStatus.cancelled,
-                ),
-            ]
-        )
-        await db.flush()
+            db.add_all(
+                [
+                    Booking(
+                        client_id=booking_clients[0].id,
+                        class_session_id=target.id,
+                        status=BookingStatus.confirmed,
+                    ),
+                    Booking(
+                        client_id=booking_clients[1].id,
+                        class_session_id=target.id,
+                        status=BookingStatus.confirmed,
+                    ),
+                    Booking(
+                        client_id=booking_clients[2].id,
+                        class_session_id=target.id,
+                        status=BookingStatus.cancelled,
+                    ),
+                ]
+            )
+            await db.flush()
 
-        fixture = WeeklyDemandFixture(
-            week_start=week_start,
-            start_boundary_session_id=start_boundary.id,
-            target_session_id=target.id,
-            open_session_id=open_session.id,
-            excluded_session_ids={
-                cancelled.id,
-                completed.id,
-                closed.id,
-                inactive.id,
-                deleted.id,
-                end_boundary.id,
-            },
-            schedule_id=schedule.id,
-            tokens={
-                role: staged_access(db, user.id, role.value)
-                for role, user in auth_users.items()
-            },
-        )
-        await db.commit()
+            fixture = WeeklyDemandFixture(
+                week_start=week_start,
+                start_boundary_session_id=start_boundary.id,
+                target_session_id=target.id,
+                open_session_id=open_session.id,
+                excluded_session_ids={
+                    cancelled.id,
+                    completed.id,
+                    closed.id,
+                    inactive.id,
+                    deleted.id,
+                    end_boundary.id,
+                },
+                schedule_id=schedule.id,
+                tokens={
+                    role: staged_access(db, user.id, role.value)
+                    for role, user in auth_users.items()
+                },
+            )
+            await db.commit()
 
-    return fixture
-
-
-@pytest.fixture
-async def weekly_demand_fixture() -> WeeklyDemandFixture:
-    return await _seed_weekly_demand_fixture()
+        yield fixture
+    finally:
+        if owned_users:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=owned_users,
+                class_session_ids=owned_class_session,
+                class_schedule_ids=owned_class_schedule,
+                gym_class_ids=owned_gym_class,
+            ))
 
 
 def _headers(fixture: WeeklyDemandFixture, role: UserRole) -> dict[str, str]:
@@ -321,11 +341,15 @@ async def test_weekly_demand_empty_week_returns_200_with_empty_items(
     api_client: httpx.AsyncClient,
     weekly_demand_fixture: WeeklyDemandFixture,
 ) -> None:
-    response = await _get_week(
-        api_client,
-        weekly_demand_fixture,
-        week_start=weekly_demand_fixture.week_start + timedelta(days=21),
-    )
+    empty_week = weekly_demand_fixture.week_start + timedelta(days=21)
+    start = _utc(datetime.combine(empty_week, time.min, tzinfo=LOCAL_TZ))
+    end = _utc(datetime.combine(empty_week + timedelta(days=7), time.min, tzinfo=LOCAL_TZ))
+    async with AsyncSessionLocal() as db:
+        if await db.scalar(select(ClassSession.id).where(
+            ClassSession.starts_at >= start, ClassSession.starts_at < end,
+        )) is not None:
+            raise RuntimeError("BLOCKED_PRECONDITION: empty-week fixture interval contains rows")
+    response = await _get_week(api_client, weekly_demand_fixture, week_start=empty_week)
 
     assert response.status_code == status.HTTP_200_OK, response.text
     assert response.json()["items"] == []
@@ -339,28 +363,35 @@ async def test_weekly_demand_excludes_historical_scheduled_session(
     historical_start = now - timedelta(hours=2)
     historical_week_start = historical_start.astimezone(LOCAL_TZ).date()
 
-    async with AsyncSessionLocal() as db:
-        historical = ClassSession(
-            class_schedule_id=weekly_demand_fixture.schedule_id,
-            starts_at=historical_start,
-            ends_at=now - timedelta(hours=1),
-            capacity_snapshot=1,
-            status=ClassSessionStatus.scheduled,
+    historical_id: uuid.UUID | None = None
+    try:
+        async with AsyncSessionLocal() as db:
+            historical = ClassSession(
+                class_schedule_id=weekly_demand_fixture.schedule_id,
+                starts_at=historical_start,
+                ends_at=now - timedelta(hours=1),
+                capacity_snapshot=1,
+                status=ClassSessionStatus.scheduled,
+            )
+            db.add(historical)
+            await db.flush()
+            historical_id = historical.id
+            await db.commit()
+
+        response = await _get_week(
+            api_client,
+            weekly_demand_fixture,
+            week_start=historical_week_start,
         )
-        db.add(historical)
-        await db.flush()
-        historical_id = historical.id
-        await db.commit()
 
-    response = await _get_week(
-        api_client,
-        weekly_demand_fixture,
-        week_start=historical_week_start,
-    )
-
-    assert response.status_code == status.HTTP_200_OK, response.text
-    ids = {uuid.UUID(item["session_id"]) for item in response.json()["items"]}
-    assert historical_id not in ids
+        assert response.status_code == status.HTTP_200_OK, response.text
+        ids = {uuid.UUID(item["session_id"]) for item in response.json()["items"]}
+        assert historical_id not in ids
+    finally:
+        if historical_id is not None:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=(), class_session_ids=(historical_id,),
+            ))
 
 
 async def test_weekly_demand_rejects_teacher(

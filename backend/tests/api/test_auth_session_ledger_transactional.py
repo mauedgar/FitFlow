@@ -45,6 +45,7 @@ async def release_pool() -> AsyncIterator[None]:
 async def owner() -> AsyncIterator[uuid.UUID]:
     await require_postgres15_test_service()
     owner_id = uuid.uuid4()
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(
@@ -52,10 +53,13 @@ async def owner() -> AsyncIterator[uuid.UUID]:
                 hashed_password=security.get_password_hash("synthetic-only"),
                 role=UserRole.client, active=True,
             ))
+            await db.flush()
+            created = True
             await db.commit()
         yield owner_id
     finally:
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(owner_id,)))
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(owner_id,)))
 
 
 def new_login(user: uuid.UUID) -> tuple[str, str]:

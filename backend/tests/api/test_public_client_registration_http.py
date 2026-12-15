@@ -23,6 +23,7 @@ from app.core.enums import UserRole
 from auth_session_test_helpers import (
     cancel_and_join_http_tasks, capture_http_creations, cleanup_synthetic_fixture,
     committed_access, require_local_test_database, finish_synthetic_cleanup,
+    require_postgres15_test_service,
 )
 from app.db.models.client import Client
 from app.db.models.user import User
@@ -330,12 +331,16 @@ async def test_db_failure_rolls_back_account_when_person_insert_fails(
 async def test_signup_cleanup_does_not_adopt_preexisting_email(
     api_client: httpx.AsyncClient,
 ) -> None:
+    await require_postgres15_test_service()
     email = f"onboarding-retained-{uuid.uuid4().hex}@example.com"
     retained_id = uuid.uuid4()
+    created = False
     try:
         async with AsyncSessionLocal() as db:
             db.add(User(id=retained_id, email=email, hashed_password="synthetic",
                         role=UserRole.client))
+            await db.flush()
+            created = True
             await db.commit()
         with pytest.raises(RuntimeError, match="marker already exists"):
             async with capture_http_creations(email=email):
@@ -354,4 +359,5 @@ async def test_signup_cleanup_does_not_adopt_preexisting_email(
             retained = await db.get(User, retained_id)
             assert retained is not None and retained.email == email
     finally:
-        await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(retained_id,)))
+        if created:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(user_ids=(retained_id,)))

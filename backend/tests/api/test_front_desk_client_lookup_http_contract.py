@@ -12,7 +12,10 @@ from fastapi import status
 
 from app.core.config import settings
 from app.core.enums import UserRole
-from auth_session_test_helpers import require_local_test_database, staged_access
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup, require_local_test_database,
+    require_postgres15_test_service, staged_access,
+)
 from app.db.models import Client, User
 from app.db.session import AsyncSessionLocal, engine
 
@@ -43,7 +46,9 @@ async def dispose_engine_pool_after_test() -> AsyncIterator[None]:
     await engine.dispose()
 
 
-async def _seed_lookup_fixture() -> LookupFixture:
+@pytest.fixture
+async def lookup_fixture() -> AsyncIterator[LookupFixture]:
+    await require_postgres15_test_service()
     marker = uuid.uuid4().hex
     document_number = f"B2-{marker}"
     target_email = f"b2-target-{marker}@example.com"
@@ -90,40 +95,44 @@ async def _seed_lookup_fixture() -> LookupFixture:
         ),
     )
 
-    async with AsyncSessionLocal() as db:
-        db.add_all([
-            admin_user,
-            front_desk_user,
-            client_caller,
-            teacher_user,
-            target,
-            neighbor,
-        ])
-        await db.flush()
+    owned_users: tuple[uuid.UUID, ...] = ()
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add_all([
+                admin_user,
+                front_desk_user,
+                client_caller,
+                teacher_user,
+                target,
+                neighbor,
+            ])
+            await db.flush()
+            owned_users = (admin_user.id, front_desk_user.id, client_caller.id,
+                           teacher_user.id, target.user_id, neighbor.user_id)
 
-        target_id = target.id
-        neighbor_id = neighbor.id
+            target_id = target.id
+            neighbor_id = neighbor.id
 
-        tokens = {
-            UserRole.admin: staged_access(db, admin_user.id, UserRole.admin.value),
-            UserRole.front_desk: staged_access(db, front_desk_user.id, UserRole.front_desk.value),
-            UserRole.client: staged_access(db, client_caller.id, UserRole.client.value),
-            UserRole.teacher: staged_access(db, teacher_user.id, UserRole.teacher.value),
-        }
-        await db.commit()
+            tokens = {
+                UserRole.admin: staged_access(db, admin_user.id, UserRole.admin.value),
+                UserRole.front_desk: staged_access(db, front_desk_user.id, UserRole.front_desk.value),
+                UserRole.client: staged_access(db, client_caller.id, UserRole.client.value),
+                UserRole.teacher: staged_access(db, teacher_user.id, UserRole.teacher.value),
+            }
+            await db.commit()
 
-    return LookupFixture(
-        document_number=document_number,
-        target_id=target_id,
-        neighbor_id=neighbor_id,
-        target_email=target_email,
-        tokens=tokens,
-    )
-
-
-@pytest.fixture
-async def lookup_fixture() -> LookupFixture:
-    return await _seed_lookup_fixture()
+        yield LookupFixture(
+            document_number=document_number,
+            target_id=target_id,
+            neighbor_id=neighbor_id,
+            target_email=target_email,
+            tokens=tokens,
+        )
+    finally:
+        if owned_users:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=owned_users,
+            ))
 
 
 def _headers(fixture: LookupFixture, role: UserRole) -> dict[str, str]:
