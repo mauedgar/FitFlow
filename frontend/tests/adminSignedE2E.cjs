@@ -1620,7 +1620,35 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
   const clientId = (await profile.json()).id;
   assert.ok(clientId);
   const membership = '/memberships/client/' + clientId + '/public';
-  const otherMembership = '/memberships/client/' + publicClass.id + '/public';
+  const otherLogin = await fetch(API + '/auth/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ username: 'other-client-fitflow@example.com', password }),
+  });
+  assert.equal(otherLogin.status, 200, 'Second synthetic client must authenticate');
+  const otherToken = (await otherLogin.json()).access_token;
+  assert.ok(otherToken);
+  const otherProfile = await fetch(API + '/clients/me', auth(otherToken));
+  assert.equal(otherProfile.status, 200);
+  const otherId = (await otherProfile.json()).id;
+  assert.ok(otherId);
+  assert.notEqual(otherId, clientId);
+  const otherMembership = '/memberships/client/' + otherId + '/public';
+  const unrelatedMembership = '/memberships/client/' + publicClass.id + '/public';
+  assert.equal((await fetch(API + unrelatedMembership, auth(clientToken))).status, 403);
+  // Both histories exist, and the two signed owners see different records.
+  // A nonowner denial is meaningful against a populated other profile.
+  for (const token of [adminToken, otherToken]) {
+    const response = await fetch(API + otherMembership, auth(token));
+    assert.equal(response.status, 200, 'Second populated owner/admin positive');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const rows = await response.json();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].plan, 'premium');
+  }
+  assert.equal((await fetch(API + membership, auth(otherToken))).status, 403,
+    'Second client cannot read first populated history');
+  assert.equal((await fetch(API + otherMembership)).status, 401);
   const operational = [
     '/gym-classes/',
     '/class-schedules/?include_relations=true',
@@ -1669,6 +1697,7 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
     assert.equal(identity.status, 200);
     assert.equal((await identity.json()).role, 'front_desk');
     assert.equal((await fetch(API + membership, auth(access))).status, 403);
+    assert.equal((await fetch(API + otherMembership, auth(access))).status, 403);
     assert.equal((await fetch(API + operational[0], auth(access))).status, 403);
     for (const route of operational.slice(1)) {
       const response = await fetch(API + route, auth(access));
@@ -1686,6 +1715,56 @@ async function verifySignedFrontDeskAndProjectionPolicy(browser, adminToken, cli
   } finally {
     await context.close();
   }
+}
+
+async function verifyOperationalClassOptionalProjection(adminToken, clientToken) {
+  const auth = token => ({ headers: { Authorization: 'Bearer ' + token } });
+  const getPage = async (limit, skip = 0, search = 'ZZ IR037 Synthetic') => {
+    const query = new URLSearchParams({
+      limit: String(limit), skip: String(skip), search, include_schedules: 'true',
+    });
+    const route = '/gym-classes/?' + query;
+    const response = await fetch(API + route, auth(adminToken));
+    assert.equal(response.status, 200, 'ADMIN optional projection: ' + route);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    return response.json();
+  };
+  const page101 = await getPage(101);
+  const page200 = await getPage(200);
+  const tail = await getPage(101, 99);
+  const empty = await getPage(200, 0, 'ZZ IR037 nonexistent exact fixture');
+  assert.equal(page101.length, 101);
+  assert.equal(page200.length, 200);
+  assert.equal(new Set(page200.map(item => item.id)).size, 200);
+  assert.deepEqual(page101.map(item => item.id), page200.slice(0, 101).map(item => item.id));
+  assert.deepEqual(tail.map(item => item.id), page200.slice(99).map(item => item.id));
+  assert.deepEqual(empty, []);
+  for (let i = 0; i < page200.length; i++) {
+    assert.equal(page200[i].name, 'ZZ IR037 Synthetic ' + String(i).padStart(3, '0'));
+    assert.ok(Array.isArray(page200[i].class_schedules));
+  }
+  assert.equal(page200[0].class_schedules.length, 1);
+  const assigned = page200[0].class_schedules[0];
+  assert.equal(assigned.allowed_plan, null);
+  assert.equal(assigned.teacher.full_name, 'Profesora Sintética');
+  assert.ok(!Object.hasOwn(assigned.teacher, 'cuil'));
+  assert.equal(page200[1].class_schedules.length, 1);
+  assert.equal(page200[1].class_schedules[0].teacher, null);
+  assert.equal(page200[1].class_schedules[0].allowed_plan, 'gym_only');
+  assert.deepEqual(page200[2].class_schedules, []);
+  for (const item of page200.slice(0, 3)) {
+    const route = '/gym-classes/' + item.id;
+    const response = await fetch(API + route, auth(adminToken));
+    assert.equal(response.status, 200, 'ADMIN operational detail: ' + item.name);
+    const detail = await response.json();
+    assert.equal(detail.id, item.id);
+    assert.deepEqual(detail.class_schedules, item.class_schedules);
+    assert.equal((await fetch(API + route, auth(clientToken))).status, 403);
+    assert.equal((await fetch(API + route)).status, 401);
+  }
+  const route = '/gym-classes/?limit=200&include_schedules=true';
+  assert.equal((await fetch(API + route, auth(clientToken))).status, 403);
+  assert.equal((await fetch(API + route)).status, 401);
 }
 
 async function run() {
@@ -1740,6 +1819,7 @@ async function run() {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
     await verifySignedFrontDeskAndProjectionPolicy(browser, signed, clientTokens.access_token);
+    await verifyOperationalClassOptionalProjection(signed, clientTokens.access_token);
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage();
     await login(page, email);

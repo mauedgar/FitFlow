@@ -400,3 +400,24 @@ schedule projections, and tests the default operational schedule request.
 This is a source repair candidate; the exact original failed endpoint remains
 unconfirmed until competent runtime evidence. No claim of success is made for
 other optional relation-loading variants.
+
+### IR037 residual projection and populated ownership witness (prepared)
+
+The exact IR037 original identifies the optional operational catalogue's
+second implicit 100-row limit although the first query admits 200, and
+requires checking nested teacher hydration and nullable allowed_plan.
+Its membership advisory concerns the depth of the existing negative oracle,
+not a demonstrated authorization bypass. The synthetic-only fixture now
+prepares a second real client with a different populated plan, and a distinct
+filtered 200-class population with assigned/unassigned teachers, null/non-null
+plan and empty schedule relations. Tests cover reciprocal owner denial,
+owner/admin positive histories, staff denial, optional pages 101/200,
+nonzero offset, empty page and matching operational detail. The earlier
+fixture and tests are retained.
+
+This detached test/fixture preparation is intentionally not a runtime result
+and is not a repair of the ORM/DTO yet. The next composed source must make
+the optional projection and detail compatible with the existing persisted
+domain; do not replace null with an invented membership restriction.
+No source authority expansion, real account/data use, new public visibility
+policy, or retained DB execution is implied.
