@@ -415,9 +415,15 @@ owner/admin positive histories, staff denial, optional pages 101/200,
 nonzero offset, empty page and matching operational detail. The earlier
 fixture and tests are retained.
 
-This detached test/fixture preparation is intentionally not a runtime result
-and is not a repair of the ORM/DTO yet. The next composed source must make
-the optional projection and detail compatible with the existing persisted
-domain; do not replace null with an invented membership restriction.
-No source authority expansion, real account/data use, new public visibility
-policy, or retained DB execution is implied.
+The composed candidate preserves the original filtered root query, ordering
+and pagination and removes the second root query and its implicit 100-row
+limit. Optional operational schedule projection requests nested teacher
+hydration from the same selected roots; detail and existing schedule-enabled
+create/update readback use the matching relation loader. The nested
+operational allowed_plan field is required in the response but permits null,
+as the persisted model and existing schedule DTO do. No invented restriction,
+schema migration, permission or public projection change. The existing
+default summary continues to omit class_schedules. The prior filters and
+ordering are preserved, not a certification of every unrelated pagination
+variant. The expanded fixture and regressions require native validation on
+this exact successor. No real account/data use or retained DB execution.

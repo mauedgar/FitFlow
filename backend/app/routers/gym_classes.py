@@ -134,6 +134,7 @@ async def list_gym_classes(  # noqa: PLR0913
         teacher_id=teacher_id,
         date_from=date_from,
         date_to=date_to,
+        include_schedules=include_schedules,
     )
 
     if not include_schedules:
@@ -152,17 +153,9 @@ async def list_gym_classes(  # noqa: PLR0913
             for c in classes
         ]
 
-    ids = [c.id for c in classes]
-    classes_with_sched = await gym_class.get_multi(
-        db=db,
-        filters={"id": ids},
-        options=[
-            gym_class.model.class_schedules.property.lazyload,
-        ],
-    )
-
-    classes_map = {c.id: c for c in classes_with_sched}
-    return [GymClassWithRelations.model_validate(classes_map[i]) for i in ids]
+    # Serialize the exact filtered root page, already hydrated by the CRUD.
+    # In particular, no independent 100-row limit or ID-map lookup follows.
+    return [GymClassWithRelations.model_validate(c) for c in classes]
 # --------------------------------------------------------------------------- #
 # Obtener GymClass por ID (operativo)
 # --------------------------------------------------------------------------- #
