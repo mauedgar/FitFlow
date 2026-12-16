@@ -283,11 +283,30 @@ async def test_admin_can_create_update_and_soft_delete_class(
         )
         assert edited.status_code == status.HTTP_200_OK, edited.text
         assert edited.json()["name"] == name + " updated"
+
+        # Establish that this exact class is publicly visible before DELETE.
+        public_url = f"{API}/gym-classes/{new_id}/public"
+        visible = await api_client.get(public_url)
+        assert visible.status_code == status.HTTP_200_OK, visible.text
+        assert visible.json()["id"] == new_id
+        assert visible.json()["name"] == name + " updated"
+
         removed = await api_client.delete(
             f"{API}/gym-classes/{new_id}",
             headers=headers,
         )
         assert removed.status_code == status.HTTP_202_ACCEPTED, removed.text
+
+        # Observe the committed soft-delete before fixture cleanup can erase it.
+        async with AsyncSessionLocal() as db:
+            saved = await db.get(GymClass, uuid.UUID(new_id))
+            assert saved is not None
+            assert saved.active is False
+            assert saved.deleted_at is not None
+            assert saved.name == name + " updated"
+
+        hidden = await api_client.get(public_url)
+        assert hidden.status_code == status.HTTP_404_NOT_FOUND, hidden.text
 
 
 async def test_public_class_catalog_stays_accessible_without_credentials(

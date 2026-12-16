@@ -596,19 +596,56 @@ async def test_concurrent_http_put_then_delete_serializes_client_profile(
     delete_started = asyncio.Event()
     original_detail = crud_client_local.get_with_relations
     original_get = crud_client_local.get
+    put_backend_pid: int | None = None
+    delete_backend_pid: int | None = None
 
     async def paused_detail(*, db, client_id, for_update=False):
+        nonlocal put_backend_pid
         result = await original_detail(db=db, client_id=client_id, for_update=for_update)
-        if for_update:
+        if for_update and client_id == profile_fixture.profile_id:
+            assert result is not None
+            # The same transaction holds the actual PUT row locks.
+            put_backend_pid = await db.scalar(text("SELECT pg_backend_pid()"))
             locked.set()
-            await asyncio.wait_for(continue_put.wait(), timeout=10)
+            await asyncio.wait_for(continue_put.wait(), timeout=25)
         return result
 
     async def observed_delete_get(*, db, obj_id, **kwargs):
+        nonlocal delete_backend_pid
         result = await original_get(db=db, obj_id=obj_id, **kwargs)
         if obj_id == profile_fixture.profile_id:
+            assert result is not None
+            # Capture the transaction that will perform the real DELETE update.
+            delete_backend_pid = await db.scalar(text("SELECT pg_backend_pid()"))
             delete_started.set()
         return result
+
+    async def assert_delete_is_waiting_on_put_lock():
+        assert isinstance(put_backend_pid, int)
+        assert isinstance(delete_backend_pid, int)
+        assert put_backend_pid != delete_backend_pid
+        query = text(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity
+                WHERE pid = :delete_pid AND datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND :put_pid = ANY(pg_blocking_pids(pid))
+                  AND query ILIKE '%UPDATE%persons%'
+                  AND query ILIKE '%deleted_at%'
+            )
+            """
+        )
+        async with AsyncSessionLocal() as observer:
+            for _ in range(100):
+                if await observer.scalar(query, {
+                    "delete_pid": delete_backend_pid, "put_pid": put_backend_pid,
+                }):
+                    return
+                # Refresh the statistics snapshot before the next bounded observation.
+                await observer.rollback()
+                await asyncio.sleep(0.05)
+        pytest.fail("The exact DELETE backend never waited on PUT's row lock")
 
     monkeypatch.setattr(crud_client_local, "get_with_relations", paused_detail)
     monkeypatch.setattr(crud_client_local, "get", observed_delete_get)
@@ -622,6 +659,7 @@ async def test_concurrent_http_put_then_delete_serializes_client_profile(
         await asyncio.wait_for(locked.wait(), timeout=10)
         delete_task = asyncio.create_task(api_client.delete(url, headers=admin_headers))
         await asyncio.wait_for(delete_started.wait(), timeout=10)
+        await asyncio.wait_for(assert_delete_is_waiting_on_put_lock(), timeout=8)
         assert not put_task.done()
         assert not delete_task.done()
         continue_put.set()
