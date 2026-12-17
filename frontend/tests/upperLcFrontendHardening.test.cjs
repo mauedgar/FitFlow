@@ -507,3 +507,393 @@ test('Booking callback effects stay bound to the original mounted session', asyn
   assert.deepEqual(baseline(), settled);
   assert.equal(networkCalls, 1);
 });
+
+// IR042: controlled causal witnesses. Execute the real transpiled consumers;
+// model hook scheduling and network settlement explicitly, not a browser or
+// a server transaction. No credentials, real timers or external requests.
+function controlledHooks() {
+  const slots = [];
+  let cursor = 0, dirty = false, effects = [], writes = 0, component, props, tree;
+  const sameDeps = (a, b) => a && b && a.length === b.length &&
+    a.every((value, i) => Object.is(value, b[i]));
+  const hooks = {
+    useState(initial) {
+      const i = cursor++;
+      if (!slots[i]) slots[i] = { value: typeof initial === 'function' ? initial() : initial };
+      const slot = slots[i];
+      return [slot.value, next => {
+        writes++;
+        const value = typeof next === 'function' ? next(slot.value) : next;
+        if (!Object.is(slot.value, value)) { slot.value = value; dirty = true; }
+      }];
+    },
+    useRef(current) {
+      const i = cursor++;
+      if (!slots[i]) slots[i] = { current };
+      return slots[i];
+    },
+    useCallback(callback, deps) {
+      const i = cursor++;
+      if (!sameDeps(slots[i]?.deps, deps)) slots[i] = { value: callback, deps };
+      return slots[i].value;
+    },
+    useEffect(effect, deps) {
+      const i = cursor++;
+      const old = slots[i];
+      if (sameDeps(old?.deps, deps)) return;
+      const slot = { deps, cleanup: undefined };
+      slots[i] = slot;
+      effects.push(() => { old?.cleanup?.(); slot.cleanup = effect(); });
+    },
+  };
+  const render = () => {
+    cursor = 0; dirty = false; effects = [];
+    tree = component(props);
+    const pending = effects;
+    effects = [];
+    for (const effect of pending) effect();
+    return tree;
+  };
+  return {
+    hooks,
+    mount(fn, input = {}) { component = fn; props = input; return render(); },
+    render,
+    tree: () => tree,
+    writes: () => writes,
+    async settle() {
+      // Drain the controlled promise chain, then re-render only on state changes.
+      // setImmediate is a local event-loop boundary, not a timed race.
+      for (let i = 0; i < 20; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (!dirty) return tree;
+        render();
+      }
+      assert.fail('controlled component did not settle');
+    },
+    unmount() { for (const slot of slots) slot?.cleanup?.(); },
+  };
+}
+
+function controlledModule(source, modules, globals = {}) {
+  const js = ts.transpileModule(load(source), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    reportDiagnostics: true,
+  });
+  assert.equal(js.diagnostics.length, 0);
+  const exported = {};
+  new Function('require', 'exports', ...Object.keys(globals), js.outputText)(
+    name => { assert.ok(Object.hasOwn(modules, name), 'unexpected dependency: ' + name); return modules[name]; },
+    exported, ...Object.values(globals),
+  );
+  return exported;
+}
+
+const controlledJsx = (type, props) => ({ type, props });
+const controlledJsxRuntime = { jsx: controlledJsx, jsxs: controlledJsx };
+const deferredResponse = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const syntheticStorage = (initial = {}) => {
+  const values = new Map(Object.entries(initial));
+  return {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+    snapshot: () => Object.fromEntries(values),
+  };
+};
+const syntheticUuid = n => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0');
+const syntheticSession = (n, role = 'admin') => ({
+  access_token: JSON.stringify({ sub: 'synthetic-' + n + '@example.invalid', role,
+    sid: syntheticUuid(n), exp: 4102444800 }),
+  csrf_token: 'synthetic-csrf-' + n,
+});
+const pendingStorage = (operation, family) => syntheticStorage({
+  fitflow_logout_pending: '1', fitflow_logout_operation: operation, fitflow_logout_family: family,
+});
+
+function controlledAuth({ local = syntheticStorage(), session = syntheticStorage(),
+  restore = () => Promise.reject(new Error('synthetic missing cookie')), family = null } = {}) {
+  const h = controlledHooks();
+  const generation = controlledModule('utils/authSessionGeneration.ts', {});
+  const sync = generation.AUTH_SYNC_KEY;
+  let uuid = 100000, timerId = 0, cookieFamily = family, clears = 0;
+  const listeners = new Map(), timers = new Map(), calls = [];
+  const window = {
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(callback);
+    },
+    removeEventListener(type, callback) { listeners.get(type)?.delete(callback); },
+    setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const api = {
+    defaults: { headers: { common: {} } },
+    async get(url) {
+      calls.push(['GET', url]);
+      if (url === '/auth/browser/session') return { data: await restore() };
+      assert.equal(url, '/auth/browser/logout-proof');
+      return { data: { sid: cookieFamily, csrf_token: 'synthetic-proof' } };
+    },
+    async post(url, _data, options) {
+      calls.push(['POST', url, cookieFamily]);
+      assert.equal(url, '/auth/browser/logout');
+      assert.equal(options.headers['X-CSRF-Token'], 'synthetic-proof');
+      return { status: 204 }; // Controlled transport ACK, not a real revocation.
+    },
+  };
+  const axios = { isAxiosError: () => false };
+  const service = controlledModule('services/classService.ts', {
+    axios, './api': api, '../utils/authSessionGeneration': generation,
+    '../utils/browserCookieLock': {
+      withExclusiveBrowserCookie: operation => operation(new AbortController().signal),
+    },
+  }, { localStorage: local, sessionStorage: session });
+  const queryClient = { clear: () => { clears++; } };
+  const provider = controlledModule('context/AuthProvider.tsx', {
+    react: h.hooks, 'react/jsx-runtime': controlledJsxRuntime,
+    '@tanstack/react-query': { useQuery: () => ({ isLoading: false }), useQueryClient: () => queryClient },
+    'jwt-decode': { jwtDecode: JSON.parse }, axios, '../services/api': api,
+    '../services/classService': service, './AuthContext': { AuthContext: { Provider: 'Provider' } },
+    '../utils/authSessionGeneration': generation,
+  }, { localStorage: local, sessionStorage: session, window,
+    crypto: { randomUUID: () => syntheticUuid(++uuid) } });
+  h.mount(provider.AuthProvider);
+  const value = () => { assert.ok(h.tree()); return h.tree().props.value; };
+  return {
+    ...h, local, session, calls, value, sync,
+    setFamily: sid => { cookieFamily = sid; },
+    posts: () => calls.filter(call => call[0] === 'POST'),
+    emit(epoch) {
+      local.setItem(sync, epoch);
+      for (const callback of listeners.get('storage') ?? []) callback({ key: sync, newValue: epoch });
+    },
+    fireRecovery() {
+      const pending = [...timers].filter(([, timer]) => timer.delay === 150);
+      assert.equal(pending.length, 1, 'exact orphan recovery scheduled');
+      const [id, timer] = pending[0]; timers.delete(id); timer.callback();
+    },
+    snapshot() {
+      const v = value();
+      return { token: v.token, user: v.currentUser, role: v.userRole,
+        confirmation: v.logoutConfirmation, loading: v.isLoadingAuth, generation: generation.getAuthSessionGeneration(),
+        bearer: api.defaults.headers.common.Authorization, clears, writes: h.writes(),
+        local: local.snapshot(), session: session.snapshot() };
+    },
+  };
+}
+
+test('Receipt history crosses cap128 and reload never treats an evicted receipt as a fresh ACK', async () => {
+  const h = controlledAuth();
+  await h.settle();
+  const operations = [], families = [];
+  for (let n = 1; n <= 129; n++) {
+    const s = syntheticSession(n);
+    const family = syntheticUuid(n);
+    h.setFamily(family);
+    assert.equal(h.value().login(s.access_token, s.csrf_token), true);
+    await h.settle();
+    h.value().logout();
+    await h.settle();
+    assert.equal(h.value().logoutConfirmation, 'confirmed');
+    assert.equal(h.posts().length, n);
+    assert.equal(h.posts().at(-1)[2], family);
+    const operation = h.local.getItem('fitflow_logout_confirmed_operation');
+    assert.ok(operation && !operations.includes(operation));
+    operations.push(operation); families.push(family);
+    const history = JSON.parse(h.local.getItem('fitflow_logout_confirmed_history'));
+    assert.deepEqual(history, operations.slice(-128));
+  }
+  h.unmount();
+  const local = h.local;
+  const retained = controlledAuth({ local, session: pendingStorage(operations[1], families[1]) });
+  await retained.settle();
+  assert.equal(retained.value().logoutConfirmation, 'confirmed');
+  assert.equal(retained.calls.length, 0, 'non-latest retained ACK recognized without network');
+  assert.equal(retained.session.getItem('fitflow_logout_pending'), null);
+  retained.unmount();
+  // The replacement family is not the owner of the evicted operation.
+  const replacement = syntheticUuid(130);
+  for (const matchingOldEpoch of [false, true]) {
+    if (matchingOldEpoch) local.setItem(h.sync, 'logout-pending|1|' + operations[0] + '|' + families[0]);
+    const evicted = controlledAuth({ local, session: pendingStorage(operations[0], families[0]), family: replacement });
+    await evicted.settle();
+    assert.equal(evicted.value().logoutConfirmation, 'pending');
+    assert.equal(evicted.calls.length, 0);
+    evicted.fireRecovery();
+    await evicted.settle();
+    assert.equal(evicted.value().logoutConfirmation, 'expired-unconfirmed');
+    assert.equal(evicted.session.getItem('fitflow_logout_pending'), null);
+    assert.equal(evicted.posts().length, 0);
+    assert.deepEqual(evicted.calls, matchingOldEpoch ? [['GET', '/auth/browser/logout-proof']] : []);
+    assert.equal(local.getItem('fitflow_logout_confirmed_operation'), operations[128]);
+    assert.deepEqual(JSON.parse(local.getItem('fitflow_logout_confirmed_history')), operations.slice(-128));
+    evicted.unmount();
+  }
+});
+
+test('Initial and shared restore completions cannot adopt or clear a replacement identity', async () => {
+  // Positive control: both actual restore consumers can adopt a current response.
+  const initial = deferredResponse(), shared = deferredResponse();
+  const queue = [initial, shared];
+  const positive = controlledAuth({ restore: () => {
+    assert.ok(queue.length); return queue.shift().promise;
+  } });
+  initial.resolve(syntheticSession(1));
+  await positive.settle();
+  assert.equal(positive.value().token, syntheticSession(1).access_token);
+  positive.emit('login|1|' + syntheticUuid(2));
+  await positive.settle();
+  shared.resolve(syntheticSession(2));
+  await positive.settle();
+  assert.equal(positive.value().token, syntheticSession(2).access_token);
+  assert.equal(queue.length, 0);
+  positive.unmount();
+  // Hold both actual GETs across a signed pending-family recovery and new login.
+  // Exercise both late success and failure on each consumer.
+  for (const initialSucceeds of [true, false]) {
+    const heldInitial = deferredResponse(), heldShared = deferredResponse();
+    const restores = [heldInitial, heldShared];
+    const oldFamily = syntheticUuid(3), operation = syntheticUuid(400);
+    const h = controlledAuth({ family: oldFamily, restore: () => {
+      assert.ok(restores.length); return restores.shift().promise;
+    } });
+    assert.equal(h.calls.length, 1);
+    h.emit('login|2|' + syntheticUuid(3));
+    await h.settle();
+    assert.equal(restores.length, 0);
+    h.emit('logout-pending|3|' + operation + '|' + oldFamily);
+    await h.settle();
+    assert.equal(h.value().logoutConfirmation, 'pending');
+    h.fireRecovery();
+    await h.settle();
+    assert.deepEqual(h.posts(), [['POST', '/auth/browser/logout', oldFamily]]);
+    assert.equal(h.value().logoutConfirmation, 'confirmed');
+    const replacement = syntheticSession(4);
+    h.setFamily(syntheticUuid(4));
+    assert.equal(h.value().login(replacement.access_token, replacement.csrf_token), true);
+    await h.settle();
+    assert.equal(h.value().token, replacement.access_token);
+    assert.equal(h.value().isLoadingAuth, false);
+    const before = h.snapshot();
+    if (initialSucceeds) {
+      heldInitial.resolve(syntheticSession(3)); heldShared.reject(new Error('late shared failure'));
+    } else {
+      heldInitial.reject(new Error('late initial failure')); heldShared.resolve(syntheticSession(3));
+    }
+    await h.settle();
+    assert.deepEqual(h.snapshot(), before, 'late restore must not write state, bearer, storage or cache');
+    assert.equal(h.posts().length, 1);
+    h.unmount();
+  }
+});
+
+function controlledFrontDesk(kind) {
+  const h = controlledHooks();
+  const generation = controlledModule('utils/authSessionGeneration.ts', {});
+  const local = syntheticStorage({ [generation.AUTH_SYNC_KEY]: 'original' });
+  const lookup = controlledModule('utils/frontDeskLookupIntent.ts', {});
+  const client = { id: 'client-owned', full_name: 'Synthetic', document_number: '123', email: 'synthetic@example.invalid' };
+  const booking = { id: 'booking-owned', client_id: client.id, client_name: 'Synthetic', status: 'confirmed' };
+  const session = { id: 'session-owned', starts_at: 'synthetic', ends_at: 'synthetic' };
+  const held = deferredResponse(), dispatched = [], calls = [], toasts = [], invalidations = [];
+  const queryClient = { invalidateQueries: async value => { invalidations.push(value.queryKey); } };
+  const chakra = new Proxy({ Card: { Root: 'CardRoot', Body: 'CardBody' }, Field: { Root: 'FieldRoot', Label: 'FieldLabel' } },
+    { get: (target, key) => Object.hasOwn(target, key) ? target[key] : String(key) });
+  const source = controlledModule('pages/FrontDeskPage.tsx', {
+    react: h.hooks, 'react/jsx-runtime': controlledJsxRuntime, '@chakra-ui/react': chakra,
+    '../components/ui/toaster-store': { toaster: { create: value => toasts.push(value) } },
+    '@tanstack/react-query': {
+      useQueryClient: () => queryClient,
+      useQuery: options => ({ isSuccess: true, data: options.queryKey[1] === 'today'
+        ? { sessions: [session] } : kind === 'check-in' ? [booking] : [] }),
+      useMutation: options => ({ isPending: false, mutate: request => {
+        const promise = options.mutationFn(request);
+        dispatched.push({ options, request, promise });
+      } }),
+    },
+    '../types': { BookingStatus: { CONFIRMED: 'confirmed', CANCELLED: 'cancelled' } },
+    '../context/useAuth': { useAuth: () => ({ currentUser: { email: 'original@example.invalid' },
+      sessionGeneration: generation.getAuthSessionGeneration() }) },
+    '../utils/authSessionGeneration': generation,
+    '../utils/businessTimezone': { businessTimeLabel: () => 'synthetic' },
+    '../utils/frontDeskLookupIntent': lookup,
+    '../services/frontDeskService': {
+      getClientByDocument: async document => { calls.push(['lookup', document]); return client; },
+      ensureFallbackBooking: (sessionId, clientId) => { calls.push(['fallback', sessionId, clientId]); return held.promise; },
+      checkIn: (sessionId, bookingId) => { calls.push(['check-in', sessionId, bookingId]); return held.promise; },
+    },
+  }, { localStorage: local });
+  const root = source.default();
+  h.mount(root.type, root.props);
+  const find = (node, predicate) => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (Array.isArray(node)) return node.map(item => find(item, predicate)).find(Boolean);
+    if (predicate(node)) return node;
+    return find(node.props?.children, predicate);
+  };
+  const node = predicate => { const result = find(h.tree(), predicate); assert.ok(result); return result; };
+  const click = label => node(n => n.type === 'Button' && n.props.children === label).props.onClick();
+  return {
+    ...h, generation, local, held, dispatched, calls, booking, toasts, invalidations,
+    async dispatch() {
+      node(n => n.type === 'Input').props.onChange({ target: { value: '123' } });
+      await h.settle();
+      node(n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+      const request = dispatched.shift();
+      assert.deepEqual(calls, [['lookup', '123']]);
+      request.options.onSuccess(await request.promise, request.request);
+      await h.settle();
+      click('Seleccionar sesión');
+      await h.settle();
+      click(kind === 'fallback' ? 'Crear reserva ordinaria' : 'Registrar check-in');
+      assert.equal(dispatched.length, 1);
+      assert.deepEqual(calls.at(-1), [kind, session.id, kind === 'fallback' ? client.id : booking.id]);
+      return dispatched.shift();
+    },
+    snapshot: () => ({ writes: h.writes(), toasts: toasts.slice(), invalidations: invalidations.slice(), calls: calls.slice() }),
+  };
+}
+
+test('Actual FrontDesk fallback and check-in callbacks retire across session supersession', async () => {
+  for (const kind of ['fallback', 'check-in']) {
+    for (const mode of ['fresh-success', 'fresh-error', 'generation-success', 'generation-error', 'epoch-success', 'unmount-error']) {
+      const h = controlledFrontDesk(kind);
+      const original = await h.dispatch();
+      if (mode.startsWith('generation')) h.generation.advanceAuthSessionGeneration();
+      if (mode.startsWith('epoch')) h.local.setItem(h.generation.AUTH_SYNC_KEY, 'replacement');
+      if (mode.startsWith('unmount')) h.unmount();
+      const before = h.snapshot();
+      const fresh = mode.startsWith('fresh');
+      const failed = mode.endsWith('error');
+      if (!fresh) assert.throws(() => original.options.mutationFn(original.request), /superseded/);
+      if (failed) h.held.reject(new Error('controlled mutation failure'));
+      else h.held.resolve(kind === 'fallback' ? { created: true, booking: h.booking } : h.booking);
+      const outcome = await original.promise.then(
+        result => ({ ok: true, result }), error => ({ ok: false, error }),
+      );
+      assert.equal(outcome.ok, !failed, 'exact controlled transport outcome');
+      if (outcome.ok) original.options.onSuccess(outcome.result, original.request);
+      else original.options.onError(outcome.error, original.request);
+      if (!fresh) {
+        assert.deepEqual(h.snapshot(), before, 'obsolete actual callback must not write, invalidate, toast or redispatch');
+      } else if (failed) {
+        assert.equal(h.toasts.length, 1);
+        assert.equal(h.toasts[0].type, 'error');
+        assert.equal(h.invalidations.length, 0);
+      } else {
+        assert.equal(h.toasts.length, 1);
+        assert.equal(h.toasts[0].type, 'success');
+        assert.equal(h.writes(), before.writes + 1);
+        assert.deepEqual(h.invalidations.slice().sort((a,b) => a.length-b.length), [
+          ['frontDesk', 'today', 'original@example.invalid', 0],
+          ['frontDesk', 'bookings', 'original@example.invalid', 0, 'session-owned'],
+        ]);
+      }
+      if (!mode.startsWith('unmount')) h.unmount();
+    }
+  }
+});
