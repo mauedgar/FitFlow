@@ -576,7 +576,7 @@ function controlledHooks() {
 
 function controlledModule(source, modules, globals = {}) {
   const js = ts.transpileModule(load(source), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
     reportDiagnostics: true,
   });
   assert.equal(js.diagnostics.length, 0);
