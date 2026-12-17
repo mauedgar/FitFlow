@@ -1,5 +1,5 @@
 import { toaster } from '../components/ui/toaster-store';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Badge,
   Box,
@@ -17,6 +17,8 @@ import {
 } from '@chakra-ui/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookingStatus } from '../types';
+import { useAuth } from '../context/useAuth';
+import { AUTH_SYNC_KEY, getAuthSessionGeneration } from '../utils/authSessionGeneration';
 import { businessTimeLabel } from '../utils/businessTimezone';
 import { isCurrentLookupIntent, nextLookupIntent, type LookupIntent } from '../utils/frontDeskLookupIntent';
 import frontDeskService, {
@@ -26,6 +28,30 @@ import frontDeskService, {
 } from '../services/frontDeskService';
 
 const FrontDeskPage: React.FC = () => {
+  const { currentUser, sessionGeneration } = useAuth();
+  if (!currentUser) return null;
+  return <FrontDeskSession key={sessionGeneration} principal={currentUser.email}
+    generation={sessionGeneration} />;
+};
+
+const FrontDeskSession: React.FC<{ principal: string; generation: number }> = ({
+  principal, generation,
+}) => {
+  const active = useRef(true);
+  const epoch = useRef(localStorage.getItem(AUTH_SYNC_KEY));
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const isCurrentSession = () => active.current &&
+    generation === getAuthSessionGeneration() &&
+    localStorage.getItem(AUTH_SYNC_KEY) === epoch.current;
+  const requireCurrentSession = () => {
+    if (!isCurrentSession()) throw new Error('Front Desk session superseded');
+  };
+  const dayKey = ['frontDesk', 'today', principal, generation] as const;
+  const bookingsKey = (sessionId: string | null) =>
+    ['frontDesk', 'bookings', principal, generation, sessionId] as const;
   const [documentNumber, setDocumentNumber] = useState('');
   // Revision increments at each edit and at each submitted request.
   // Ref updates synchronously so a late response cannot reidentify an old client.
@@ -37,14 +63,19 @@ const FrontDeskPage: React.FC = () => {
 
   // A document lookup is the entry point; session selection cannot identify a client.
   const lookupMutation = useMutation({
-    mutationFn: (intent: LookupIntent) => frontDeskService.getClientByDocument(intent.document),
+    mutationFn: (intent: LookupIntent) => {
+      requireCurrentSession();
+      return frontDeskService.getClientByDocument(intent.document);
+    },
     onSuccess: (resolved, intent) => {
+      if (!isCurrentSession()) return;
       if (!isCurrentLookupIntent(lookupIntentRef.current, intent)) return;
       setClient(resolved);
       setSelectedSessionId(null);
       setPreparedBooking(null);
     },
     onError: (_error, intent) => {
+      if (!isCurrentSession()) return;
       if (!isCurrentLookupIntent(lookupIntentRef.current, intent)) return;
       setClient(null);
       setSelectedSessionId(null);
@@ -54,26 +85,35 @@ const FrontDeskPage: React.FC = () => {
   });
 
   const dayQuery = useQuery({
-    queryKey: ['frontDesk', 'today'],
-    queryFn: frontDeskService.getToday,
+    queryKey: dayKey,
+    queryFn: () => {
+      requireCurrentSession();
+      return frontDeskService.getToday();
+    },
     enabled: client !== null,
   });
 
   const bookingsQuery = useQuery({
-    queryKey: ['frontDesk', 'bookings', selectedSessionId],
-    queryFn: () => frontDeskService.getSessionBookings(selectedSessionId!),
+    queryKey: bookingsKey(selectedSessionId),
+    queryFn: () => {
+      requireCurrentSession();
+      return frontDeskService.getSessionBookings(selectedSessionId!);
+    },
     enabled: client !== null && selectedSessionId !== null,
   });
 
   const fallbackMutation = useMutation({
-    mutationFn: ({ sessionId, clientId }: { sessionId: string; clientId: string }) =>
-      frontDeskService.ensureFallbackBooking(sessionId, clientId),
+    mutationFn: ({ sessionId, clientId }: { sessionId: string; clientId: string }) => {
+      requireCurrentSession();
+      return frontDeskService.ensureFallbackBooking(sessionId, clientId);
+    },
     onSuccess: (result, request) => {
+      if (!isCurrentSession()) return;
       if (selectedSessionId === request.sessionId && client?.id === request.clientId) {
         setPreparedBooking(result.booking);
       }
-      void queryClient.invalidateQueries({ queryKey: ['frontDesk', 'bookings', request.sessionId] });
-      void queryClient.invalidateQueries({ queryKey: ['frontDesk', 'today'] });
+      void queryClient.invalidateQueries({ queryKey: bookingsKey(request.sessionId) });
+      void queryClient.invalidateQueries({ queryKey: dayKey });
       toaster.create({
         title: result.created ? 'Reserva ordinaria creada' : 'Reserva existente localizada',
         description: 'El check-in requiere una acción explícita separada.',
@@ -83,6 +123,7 @@ const FrontDeskPage: React.FC = () => {
       });
     },
     onError: () => {
+      if (!isCurrentSession()) return;
       toaster.create({
         title: 'No se pudo crear la reserva',
         description: 'El backend debe validar la membresía y elegibilidad.',
@@ -94,15 +135,19 @@ const FrontDeskPage: React.FC = () => {
   });
 
   const checkInMutation = useMutation({
-    mutationFn: ({ sessionId, bookingId }: { sessionId: string; bookingId: string }) =>
-      frontDeskService.checkIn(sessionId, bookingId),
+    mutationFn: ({ sessionId, bookingId }: { sessionId: string; bookingId: string }) => {
+      requireCurrentSession();
+      return frontDeskService.checkIn(sessionId, bookingId);
+    },
     onSuccess: (booking, request) => {
+      if (!isCurrentSession()) return;
       if (selectedSessionId === request.sessionId) setPreparedBooking(booking);
-      void queryClient.invalidateQueries({ queryKey: ['frontDesk', 'today'] });
-      void queryClient.invalidateQueries({ queryKey: ['frontDesk', 'bookings', request.sessionId] });
+      void queryClient.invalidateQueries({ queryKey: dayKey });
+      void queryClient.invalidateQueries({ queryKey: bookingsKey(request.sessionId) });
       toaster.create({ title: 'Check-in registrado', type: 'success', duration: 2500, closable: true });
     },
     onError: () => {
+      if (!isCurrentSession()) return;
       toaster.create({ title: 'No se pudo registrar el check-in', type: 'error', duration: 3500, closable: true });
     },
   });

@@ -1,5 +1,8 @@
 // src/services/classService.ts
+import axios from 'axios';
 import apiClient from './api';
+import { withExclusiveBrowserCookie } from '../utils/browserCookieLock';
+import { AUTH_SYNC_KEY, getAuthSessionGeneration } from '../utils/authSessionGeneration';
 
 import {
   type GymClass,
@@ -9,7 +12,7 @@ import {
   type ClassSession,
   type Booking,
   type BookingCreatePayload,
-  type TokenResponse,
+  type BrowserSessionResponse,
   type ClientWeeklyAgendaView
 } from '../types';
 
@@ -18,26 +21,127 @@ interface LoginPayload {
   password: string;
 }
 
+/** Missing, superseded or mismatched family: no authority for another POST. */
+export class BrowserLogoutProofUnavailable extends Error {
+  constructor() {
+    super('La credencial del logout ya no está disponible.');
+    this.name = 'BrowserLogoutProofUnavailable';
+  }
+}
+
+/** Stale queued logins must not write a new cookie after a real logout. */
+export class BrowserLoginSuperseded extends Error {
+  constructor() {
+    super('El estado de la sesión cambió antes de iniciar el login.');
+    this.name = 'BrowserLoginSuperseded';
+  }
+}
+
 const classService = {
   // --- Autenticación ---
-  async login(payload: LoginPayload): Promise<TokenResponse> {
-    const formData = new URLSearchParams();
-    formData.append('username', payload.username);
-    formData.append('password', payload.password);
-
-    const response = await apiClient.post<TokenResponse>('/auth/token', formData, {
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
+  async login(
+    payload: LoginPayload,
+    expectedGeneration: number,
+    expectedSharedEpoch: string | null,
+  ): Promise<BrowserSessionResponse> {
+    return withExclusiveBrowserCookie(async (signal) => {
+      // Evaluate inside the Web Lock before POST/Set-Cookie. Cross-tab storage
+      // events can arrive late, so compare the actual shared epoch too.
+      if (getAuthSessionGeneration() !== expectedGeneration ||
+          localStorage.getItem(AUTH_SYNC_KEY) !== expectedSharedEpoch ||
+          localStorage.getItem(AUTH_SYNC_KEY)?.startsWith('logout-pending|') ||
+          sessionStorage.getItem('fitflow_logout_pending') === '1') {
+        throw new BrowserLoginSuperseded();
+      }
+      const formData = new URLSearchParams();
+      formData.append('username', payload.username);
+      formData.append('password', payload.password);
+      const response = await apiClient.post<BrowserSessionResponse>(
+        '/auth/browser/token', formData,
+        { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal },
+      );
+      return response.data;
     });
+  },
+
+  async restoreBrowserSession(): Promise<BrowserSessionResponse> {
+    const result = await apiClient.get<BrowserSessionResponse>('/auth/browser/session');
+    return result.data;
+  },
+
+  async refreshBrowserSession(): Promise<BrowserSessionResponse> {
+    // Acquire the lock BEFORE reading the cookie-bound CSRF proof. A token
+    // captured by React before the lock wait may belong to another cookie.
+    return withExclusiveBrowserCookie(async (signal) => {
+      const proof = await apiClient.get<{ csrf_token: string }>(
+        '/auth/browser/logout-proof', { signal },
+      );
+      const result = await apiClient.post<BrowserSessionResponse>(
+        '/auth/browser/refresh', undefined,
+        { headers: { 'X-CSRF-Token': proof.data.csrf_token }, signal },
+      );
+      return result.data;
+    });
+  },
+
+  async recoverLogoutProof(): Promise<{ csrf_token: string; sid: string }> {
+    const response = await apiClient.get<{ csrf_token: string; sid: string }>(
+      '/auth/browser/logout-proof',
+    );
     return response.data;
+  },
+
+  async logoutBrowserSession(
+    expectedFamily: string | null, canRevoke: () => boolean, onConfirmed?: () => void,
+  ): Promise<void> {
+    // Compatibility entry point cannot bypass the exact-family precondition.
+    await this.retryBrowserLogoutFromCookie(expectedFamily, canRevoke, onConfirmed);
+  },
+
+  async retryBrowserLogoutFromCookie(
+    expectedFamily: string | null, canRevoke: () => boolean, onConfirmed?: () => void,
+  ): Promise<void> {
+    // The pending intent and its signed family must both remain current.
+    // A known receipt, superseded intent or different family never POSTs.
+    // HMAC still binds the actual POST cookie to the signed proof.
+    await withExclusiveBrowserCookie(async (signal) => {
+      if (!expectedFamily || !canRevoke()) throw new BrowserLogoutProofUnavailable();
+      let csrf: string;
+      try {
+        const proof = await apiClient.get<{ csrf_token: string; sid: string }>(
+          '/auth/browser/logout-proof', { signal },
+        );
+        if (proof.data.sid !== expectedFamily || !canRevoke()) {
+          throw new BrowserLogoutProofUnavailable();
+        }
+        csrf = proof.data.csrf_token;
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 401) {
+          throw new BrowserLogoutProofUnavailable();
+        }
+        throw error;
+      }
+      if (!canRevoke()) throw new BrowserLogoutProofUnavailable();
+      const response = await apiClient.post<void>(
+        '/auth/browser/logout', undefined,
+        { headers: { 'X-CSRF-Token': csrf }, signal },
+      );
+      if (response.status !== 204) {
+        // Axios accepts any 2xx by default; only HTTP 204 is the durable
+        // PostgreSQL revocation ACK. Other 2xx leave logout pending.
+        throw new Error('El servidor no confirmó la revocación de la sesión.');
+      }
+      // Invoke ONLY after exact HTTP 204 while Web Lock is still held.
+      onConfirmed?.();
+    });
   },
 
   // --- GymClass Endpoints ---
   async getAllClasses(): Promise<GymClass[]> {
     try {
-      const response = await apiClient.get<GymClass[]>('/gym-classes/');
-      return response.data;
+      const response = await apiClient.get<Omit<GymClass, 'class_schedules'>[]>('/gym-classes/public');
+      // The compact public catalogue does not include operational relations.
+      return response.data.map(item => ({ ...item, class_schedules: [] }));
     } catch (error) {
       console.error('Error al obtener la lista de clases:', error);
       throw error;

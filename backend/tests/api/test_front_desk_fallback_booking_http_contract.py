@@ -11,7 +11,6 @@ import httpx
 import pytest
 from fastapi import status
 from sqlalchemy import func, select
-from sqlalchemy.engine import make_url
 
 from app.core.config import settings
 from app.core.enums import (
@@ -23,7 +22,10 @@ from app.core.enums import (
     MembershipStatus,
     UserRole,
 )
-from app.core.security import create_access_token
+from auth_session_test_helpers import (
+    cleanup_synthetic_fixture, finish_synthetic_cleanup, require_local_test_database,
+    require_postgres15_test_service, staged_access,
+)
 from app.db.models import (
     Booking,
     ClassSchedule,
@@ -53,12 +55,8 @@ class FallbackFixture:
 
 @pytest.fixture(autouse=True)
 def require_isolated_test_database() -> None:
-    database_name = make_url(settings.DATABASE_URL).database
-    assert database_name == "fitflow_test", (
-        "Front Desk fallback Booking contract requires fitflow_test; "
-        f"configured database is {database_name!r}."
-    )
-
+    # Fail closed before any synthetic DB writes, even with python -O.
+    require_local_test_database()
 
 @pytest.fixture(autouse=True)
 async def dispose_engine_pool_after_test() -> AsyncIterator[None]:
@@ -66,7 +64,9 @@ async def dispose_engine_pool_after_test() -> AsyncIterator[None]:
     await engine.dispose()
 
 
-async def _seed_fallback_fixture() -> FallbackFixture:
+@pytest.fixture
+async def fallback_fixture() -> AsyncIterator[FallbackFixture]:
+    await require_postgres15_test_service()
     marker = uuid.uuid4().hex
 
     admin_user = User(
@@ -153,63 +153,65 @@ async def _seed_fallback_fixture() -> FallbackFixture:
         ),
     )
 
-    async with AsyncSessionLocal() as db:
-        db.add_all(
-            [
-                admin_user,
-                front_desk_user,
-                client_caller,
-                teacher_caller,
-                teacher,
-                gym_class,
-                schedule,
-                class_session,
-                target_client,
-                membership,
-                capacity_client,
-            ]
-        )
-        await db.flush()
-
-        db.add(
-            Booking(
-                client_id=capacity_client.id,
-                class_session_id=class_session.id,
-                status=BookingStatus.confirmed,
+    owned_users: tuple[uuid.UUID, ...] = ()
+    owned_class_session: tuple[uuid.UUID, ...] = ()
+    owned_class_schedule: tuple[uuid.UUID, ...] = ()
+    owned_gym_class: tuple[uuid.UUID, ...] = ()
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add_all(
+                [
+                    admin_user,
+                    front_desk_user,
+                    client_caller,
+                    teacher_caller,
+                    teacher,
+                    gym_class,
+                    schedule,
+                    class_session,
+                    target_client,
+                    membership,
+                    capacity_client,
+                ]
             )
-        )
-        await db.flush()
+            await db.flush()
+            owned_users = (admin_user.id, front_desk_user.id, client_caller.id, teacher_caller.id,
+                           teacher.user_id, target_client.user_id, capacity_client.user_id)
+            owned_class_session = (class_session.id,)
+            owned_class_schedule = (schedule.id,)
+            owned_gym_class = (gym_class.id,)
 
-        fixture = FallbackFixture(
-            session_id=class_session.id,
-            client_id=target_client.id,
-            membership_id=membership.id,
-            tokens={
-                UserRole.admin: create_access_token(
-                    {"sub": str(admin_user.id), "role": UserRole.admin.value}
-                ),
-                UserRole.front_desk: create_access_token(
-                    {
-                        "sub": str(front_desk_user.id),
-                        "role": UserRole.front_desk.value,
-                    }
-                ),
-                UserRole.client: create_access_token(
-                    {"sub": str(client_caller.id), "role": UserRole.client.value}
-                ),
-                UserRole.teacher: create_access_token(
-                    {"sub": str(teacher_caller.id), "role": UserRole.teacher.value}
-                ),
-            },
-        )
-        await db.commit()
+            db.add(
+                Booking(
+                    client_id=capacity_client.id,
+                    class_session_id=class_session.id,
+                    status=BookingStatus.confirmed,
+                )
+            )
+            await db.flush()
 
-    return fixture
+            fixture = FallbackFixture(
+                session_id=class_session.id,
+                client_id=target_client.id,
+                membership_id=membership.id,
+                tokens={
+                    UserRole.admin: staged_access(db, admin_user.id, UserRole.admin.value),
+                    UserRole.front_desk: staged_access(db, front_desk_user.id, UserRole.front_desk.value,),
+                    UserRole.client: staged_access(db, client_caller.id, UserRole.client.value),
+                    UserRole.teacher: staged_access(db, teacher_caller.id, UserRole.teacher.value),
+                },
+            )
+            await db.commit()
 
-
-@pytest.fixture
-async def fallback_fixture() -> FallbackFixture:
-    return await _seed_fallback_fixture()
+        yield fixture
+    finally:
+        if owned_users:
+            await finish_synthetic_cleanup(cleanup_synthetic_fixture(
+                user_ids=owned_users,
+                class_session_ids=owned_class_session,
+                class_schedule_ids=owned_class_schedule,
+                gym_class_ids=owned_gym_class,
+            ))
 
 
 def _headers(fixture: FallbackFixture, role: UserRole) -> dict[str, str]:

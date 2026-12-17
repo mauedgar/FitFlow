@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from typing import Annotated
 from uuid import UUID  # noqa: TC003
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: TC002
 
@@ -133,13 +133,20 @@ async def read_public_schedules_first(
 async def read_class_schedules(  # noqa: PLR0913
     *,
     db: Annotated[AsyncSession, Depends(get_async_session)],
+    _: Annotated[UserPublic, Depends(require_admin_or_front_desk)],
+    response: Response,
     skip: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     gym_class_id: UUID | None = None,
     teacher_id: UUID | None = None,
     include_relations: Annotated[bool, Query()] = False,
 ) -> list[ClassScheduleWithRelations]:
-    """Lista horarios con filtros operativos."""
+    """Lista horarios operativos con las relaciones requeridas por el DTO.
+
+    include_relations se conserva por compatibilidad; gym_class y teacher
+    son campos del contrato operativo incluso cuando el parámetro es false.
+    """
+    response.headers["Cache-Control"] = "no-store"
     try:
         schedules = await class_schedule_crud.get_multi_filtered(
             db=db,
@@ -147,7 +154,7 @@ async def read_class_schedules(  # noqa: PLR0913
             limit=limit,
             gym_class_id=gym_class_id,
             teacher_id=teacher_id,
-            include_relations=include_relations,
+            include_relations=True,
         )
     except SQLAlchemyError as err:
         logger.exception("Error de persistencia listando ClassSchedules")
@@ -167,8 +174,11 @@ async def read_class_schedule_by_id(
     *,
     db: Annotated[AsyncSession, Depends(get_async_session)],
     schedule_id: UUID,
+    _: Annotated[UserPublic, Depends(require_admin_or_front_desk)],
+    response: Response,
 ) -> ClassScheduleWithRelations:
-    """Obtiene un horario por ID."""
+    """Obtiene un horario operativo por ID."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         schedule = await class_schedule_crud.get(
             db=db,

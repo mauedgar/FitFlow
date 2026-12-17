@@ -39,7 +39,7 @@ class CRUDGymClass(CRUDBase[GymClass, GymClassCreate, GymClassUpdate]):
     ) -> GymClass | None:
         """Obtiene una clase del gimnasio según criterios avanzados."""
         opts: list[ORMOption] | None = (
-            [selectinload(GymClass.class_schedules)]
+            [selectinload(GymClass.class_schedules).selectinload(ClassSchedule.teacher)]
             if include_schedules
             else None
         )
@@ -62,6 +62,7 @@ class CRUDGymClass(CRUDBase[GymClass, GymClassCreate, GymClassUpdate]):
         date_from: date | None = None,
         date_to: date | None = None,
         class_id: UUID | None = None,
+        include_schedules: bool = False,
     ) -> list[GymClass]:
         """Obtiene una lista filtrada de clases del gimnasio según criterios avanzados."""
         stmt = select(GymClass).where(
@@ -100,8 +101,15 @@ class CRUDGymClass(CRUDBase[GymClass, GymClassCreate, GymClassUpdate]):
                     | (ClassSchedule.end_date <= date_to),  # type: ignore[attr-defined]
                 )
 
+        # Keep the existing root page and load nested teacher data only
+        # for the requested operational projection. Select-in loads cannot
+        # impose a second, unrelated pagination limit on the root IDs.
+        schedule_loader = selectinload(GymClass.class_schedules)
+        if include_schedules:
+            schedule_loader = schedule_loader.selectinload(ClassSchedule.teacher)
+
         stmt = (
-            stmt.options(selectinload(GymClass.class_schedules))
+            stmt.options(schedule_loader)
             .order_by(GymClass.name)
             .offset(skip)
             .limit(limit)

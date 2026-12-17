@@ -1,5 +1,5 @@
 import { toaster } from '../ui/toaster-store';
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Box, Heading, Text, VStack, HStack, Icon,
    Flex, Button, Alert, Badge,
@@ -16,7 +16,14 @@ import {
 } from '../../types';
 import classService from '../../services/classService';
 import { useAuth } from '../../context/useAuth';
+import { AUTH_SYNC_KEY, getAuthSessionGeneration } from '../../utils/authSessionGeneration';
 import { getFormattedDate } from '../../utils/formatters';
+
+interface BookingRequest {
+  payload: BookingCreatePayload;
+  generation: number;
+  epoch: string | null;
+}
 
 interface ClassScheduleSectionProps {
   classSchedule: ClassScheduleWithNextSession;
@@ -34,24 +41,39 @@ const ClassScheduleSection: React.FC<ClassScheduleSectionProps> = ({
   -------------------------------------------------------------------*/
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAuthenticated, isClient, userRole } = useAuth();
+  const { isAuthenticated, isClient, userRole, sessionGeneration } = useAuth();
+  const renderedEpoch = localStorage.getItem(AUTH_SYNC_KEY);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const isCurrentRequest = (request: Pick<BookingRequest, 'generation' | 'epoch'>) =>
+    mounted.current &&
+    request.generation === getAuthSessionGeneration() &&
+    request.epoch === localStorage.getItem(AUTH_SYNC_KEY);
 
   /* ------------------------------------------------------------------
      2. Mutación para reservar (sin cambios)
   -------------------------------------------------------------------*/
   const bookScheduleMutation = useMutation({
-    mutationFn: (payload: BookingCreatePayload) => classService.createBooking(payload),
-    onSuccess: () => {
+    mutationFn: (request: BookingRequest) => {
+      if (!isCurrentRequest(request)) throw new Error('Booking session superseded');
+      return classService.createBooking(request.payload);
+    },
+    onSuccess: (_booking, request) => {
+      if (!isCurrentRequest(request)) return;
       toaster.create({
         title: '¡Cupo reservado!',
         description: `Has reservado tu cupo recurrente para ${gymClassName}. Revisa tu calendario.`,
         type: 'success', duration: 5000, closable: true,
       });
-      queryClient.invalidateQueries({ queryKey: ['myBookings'] });
+      queryClient.invalidateQueries({ queryKey: ['myBookings', request.generation] });
       queryClient.invalidateQueries({ queryKey: ['gymClasses'] });
       onCloseModal?.();
     },
-    onError: (err: unknown) => {
+    onError: (err: unknown, request) => {
+      if (!isCurrentRequest(request)) return;
       const axiosErr = err as AxiosError<{ detail?: string }>;
       const msg = axiosErr.response?.data?.detail || 'Error al procesar la reserva.';
       toaster.create({ title: 'No se pudo completar la reserva', description: msg, type: 'error', duration: 6000, closable: true });
@@ -97,7 +119,13 @@ const ClassScheduleSection: React.FC<ClassScheduleSectionProps> = ({
       toaster.create({ title: 'Acción no permitida', description: 'Solo los clientes pueden reservar.', type: 'warning', duration: 3000, closable: true });
       return;
     }
-    bookScheduleMutation.mutate({ class_schedule_id: classSchedule.id, status: BookingStatus.CONFIRMED });
+    const request: BookingRequest = {
+      payload: { class_schedule_id: classSchedule.id, status: BookingStatus.CONFIRMED },
+      generation: sessionGeneration,
+      epoch: renderedEpoch,
+    };
+    if (!isCurrentRequest(request)) return;
+    bookScheduleMutation.mutate(request);
   };
 
   /* ------------------------------------------------------------------

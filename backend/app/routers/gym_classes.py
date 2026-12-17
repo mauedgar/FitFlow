@@ -13,7 +13,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import get_current_user
@@ -85,8 +85,8 @@ async def list_public_gym_classes_first(
     *,
     db: Annotated[AsyncSession, Depends(get_async_session)],
 ) -> list[GymClassPublic]:
-    """Register the static public path before `/{class_id}`."""
-    classes = await gym_class.get_multi(db=db)
+    """Register the compact active catalog before `/{class_id}`."""
+    classes = await gym_class.get_multi_filtered(db=db, active=True)
     return [to_gym_class_public(item) for item in classes]
 
 
@@ -96,6 +96,8 @@ async def list_public_gym_classes_first(
 @router.get("/", response_model=list[GymClassWithRelations])
 async def list_gym_classes(  # noqa: PLR0913
     *,
+    _: Annotated[User, Depends(_require_catalog_admin)],
+    response: Response,
     skip: Annotated[int, Query(ge=0)]=0,
     limit: Annotated[int, Query(ge=1, le=200)]=50,
     difficulty: Annotated[str | None, Query()] = None,
@@ -120,6 +122,7 @@ async def list_gym_classes(  # noqa: PLR0913
 
     Si `include_schedules=True`, se incluyen los horarios asociados.
     """
+    response.headers["Cache-Control"] = "no-store"
     classes = await gym_class.get_multi_filtered(
         db=db,
         skip=skip,
@@ -131,22 +134,28 @@ async def list_gym_classes(  # noqa: PLR0913
         teacher_id=teacher_id,
         date_from=date_from,
         date_to=date_to,
+        include_schedules=include_schedules,
     )
 
     if not include_schedules:
-        return [GymClassWithRelations.model_validate(c) for c in classes]
+        # The operational summary explicitly omits schedules. Validating the
+        # ORM root directly would traverse the already-loaded schedules and
+        # their unloaded teacher relations even when they were not requested.
+        return [
+            GymClassWithRelations(
+                **to_gym_class_public(c).model_dump(),
+                created_at=c.created_at,
+                updated_at=c.updated_at,
+                deleted_at=c.deleted_at,
+                active=c.active,
+                class_schedules=None,
+            )
+            for c in classes
+        ]
 
-    ids = [c.id for c in classes]
-    classes_with_sched = await gym_class.get_multi(
-        db=db,
-        filters={"id": ids},
-        options=[
-            gym_class.model.class_schedules.property.lazyload,
-        ],
-    )
-
-    classes_map = {c.id: c for c in classes_with_sched}
-    return [GymClassWithRelations.model_validate(classes_map[i]) for i in ids]
+    # Serialize the exact filtered root page, already hydrated by the CRUD.
+    # In particular, no independent 100-row limit or ID-map lookup follows.
+    return [GymClassWithRelations.model_validate(c) for c in classes]
 # --------------------------------------------------------------------------- #
 # Obtener GymClass por ID (operativo)
 # --------------------------------------------------------------------------- #
@@ -259,8 +268,8 @@ async def read_public_gym_class(
 ) -> GymClassPublic:
     """Devuelve una clase. Con sus datos sin schedules."""
     gym_classs = await gym_class.get(db=db, obj_id=class_id,include_schedules=False)
-    if not gym_classs:
-            raise HTTPException(404, "Clase no encontrada")
+    if not gym_classs or not gym_classs.active:
+        raise HTTPException(404, "Clase no encontrada")
     return to_gym_class_public(gym_classs)
 
 # Próxima sesión de una clase
